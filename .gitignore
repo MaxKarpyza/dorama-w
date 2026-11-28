@@ -1,0 +1,11 @@
+.task
+.wails
+bin
+frontend/dist
+frontend/node_modules
+
+# DoramaW
+research/
+data/
+*.exe
+*.syso

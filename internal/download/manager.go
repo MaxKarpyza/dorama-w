@@ -1,0 +1,576 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"golang.org/x/time/rate"
+
+	"doramaw/internal/models"
+	"doramaw/internal/store"
+)
+
+type FileInfo struct {
+	DurationMs int64
+	Width      int
+	Height     int
+	VCodec     string
+	ACodec     string
+	Container  string
+}
+
+type ProbeFunc func(ctx context.Context, path string) (FileInfo, error)
+
+// Job is the download job model exposed to the frontend.
+type Job = models.Job
+
+type runner struct {
+	c      *counters
+	cancel context.CancelFunc
+}
+
+type Manager struct {
+	store    *store.Store
+	settings func() models.Settings
+	emit     func(string, any)
+	client   *http.Client
+	probeFn  ProbeFunc
+	keyCache keyCache
+
+	mu        sync.Mutex
+	runners   map[string]*runner
+	cancelled map[string]bool
+	ctx       context.Context
+	active    atomic.Int32
+	limiter   atomic.Pointer[rate.Limiter]
+	wg        sync.WaitGroup
+}
+
+func NewManager(st *store.Store, settings func() models.Settings, emit func(string, any)) *Manager {
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+	m := &Manager{
+		store:     st,
+		settings:  settings,
+		emit:      emit,
+		runners:   map[string]*runner{},
+		cancelled: map[string]bool{},
+		client:    &http.Client{Transport: transport},
+	}
+	m.ApplySettings()
+	return m
+}
+
+func (m *Manager) SetProbe(fn ProbeFunc) { m.probeFn = fn }
+
+// ApplySettings rebuilds the global speed limiter.
+func (m *Manager) ApplySettings() {
+	kbps := m.settings().SpeedLimitKBps
+	if kbps <= 0 {
+		m.limiter.Store(nil)
+		return
+	}
+	bytesPerSec := rate.Limit(kbps * 1024)
+	burst := kbps * 1024 / 4
+	if burst < 64*1024 {
+		burst = 64 * 1024
+	}
+	m.limiter.Store(rate.NewLimiter(bytesPerSec, burst))
+}
+
+func (m *Manager) doer() *httpDoer {
+	return &httpDoer{client: m.client, limiter: m.limiter.Load()}
+}
+
+// pickDefaultVariant returns the requested variant, or the best one that fits
+// the height limit. When every variant is too tall, the smallest is returned.
+func pickDefaultVariant(list []models.Variant, id string, maxHeight int) models.Variant {
+	if len(list) == 0 {
+		return models.Variant{}
+	}
+	if id != "" {
+		for _, v := range list {
+			if v.ID == id {
+				return v
+			}
+		}
+	}
+	best := list[0]
+	found := false
+	for _, v := range list {
+		if maxHeight > 0 && v.Height > maxHeight {
+			continue
+		}
+		if !found || v.Height > best.Height || (v.Height == best.Height && v.Bandwidth > best.Bandwidth) {
+			best = v
+			found = true
+		}
+	}
+	if found {
+		return best
+	}
+	best = list[0]
+	for _, v := range list {
+		if v.Height > 0 && (best.Height == 0 || v.Height < best.Height) {
+			best = v
+		}
+	}
+	return best
+}
+
+func (m *Manager) ffmpegPath() string {
+	p := m.settings().FFmpegPath
+	if p == "" {
+		p = "ffmpeg"
+	}
+	return p
+}
+
+func (m *Manager) Start(ctx context.Context) {
+	m.ctx = ctx
+	m.ApplySettings()
+	jobs, err := m.store.UnfinishedJobs()
+	if err != nil {
+		return
+	}
+	autoResume := m.settings().AutoResume
+	for _, j := range jobs {
+		if autoResume {
+			if err := m.store.SetJobStatus(j.ID, models.StatusQueued, ""); err == nil {
+				m.dispatch(j.ID)
+			}
+		} else {
+			_ = m.store.SetJobStatus(j.ID, models.StatusPaused, "")
+			m.emitState(j.ID, models.StatusPaused, "")
+		}
+	}
+}
+
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	for _, r := range m.runners {
+		r.cancel()
+	}
+	m.mu.Unlock()
+	m.wg.Wait()
+	jobs, _ := m.store.UnfinishedJobs()
+	for _, j := range jobs {
+		_ = m.store.SetJobStatus(j.ID, models.StatusPaused, "")
+	}
+}
+
+func (m *Manager) ProbeURL(ctx context.Context, rawURL string) (*models.ProbeResult, error) {
+	return m.Probe(ctx, rawURL)
+}
+
+func (m *Manager) Add(req models.AddDownload) (*models.Job, error) {
+	url := strings.TrimSpace(req.URL)
+	if url == "" {
+		return nil, errors.New("пустая ссылка")
+	}
+	kind := req.Kind
+	variant := req.Variant
+	label := req.Label
+	if kind == "" || variant.URL == "" {
+		baseCtx := m.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
+		defer cancel()
+		probe, err := m.Probe(ctx, url)
+		if err != nil {
+			return nil, err
+		}
+		kind = probe.Kind
+		if len(probe.Variants) > 0 {
+			variant = pickDefaultVariant(probe.Variants, req.Variant.ID, m.settings().MaxHeight)
+		}
+		if label == "" {
+			label = probe.SuggestedName
+		}
+	}
+	titleName := ""
+	if req.TitleID != "" {
+		if t, err := m.store.GetTitle(req.TitleID); err == nil && t != nil {
+			titleName = t.Name
+		}
+	}
+	if label == "" {
+		label = urlBaseName(url)
+	}
+	job := models.Job{
+		ID: uuid.NewString(), TitleID: req.TitleID, TitleName: titleName,
+		Season: req.Season, Episode: req.Episode, Label: label,
+		URL: url, Kind: kind, VariantID: variant.ID, Variant: variant, Status: models.StatusQueued,
+	}
+	if err := m.store.CreateJob(job); err != nil {
+		return nil, err
+	}
+	m.emitState(job.ID, job.Status, "")
+	m.dispatch(job.ID)
+	return &job, nil
+}
+
+func (m *Manager) Jobs() ([]models.Job, error) { return m.store.Jobs() }
+
+func (m *Manager) dispatch(id string) {
+	baseCtx := m.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		ctx, cancel := context.WithCancel(baseCtx)
+		r := &runner{c: &counters{}, cancel: cancel}
+		m.mu.Lock()
+		m.runners[id] = r
+		m.mu.Unlock()
+		defer func() {
+			cancel()
+			m.mu.Lock()
+			delete(m.runners, id)
+			m.mu.Unlock()
+		}()
+		if !m.acquire(ctx) {
+			m.mu.Lock()
+			wasCancelled := m.cancelled[id]
+			m.mu.Unlock()
+			if wasCancelled {
+				_ = m.store.SetJobStatus(id, models.StatusCancelled, "")
+				m.emitState(id, models.StatusCancelled, "")
+			} else {
+				_ = m.store.SetJobStatus(id, models.StatusPaused, "")
+				m.emitState(id, models.StatusPaused, "")
+			}
+			return
+		}
+		defer m.active.Add(-1)
+		m.runJob(ctx, id, r)
+	}()
+}
+
+func (m *Manager) acquire(ctx context.Context) bool {
+	for {
+		maxJobs := m.settings().MaxJobs
+		if maxJobs < 1 {
+			maxJobs = 1
+		}
+		if int(m.active.Load()) < maxJobs {
+			m.active.Add(1)
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
+	job, err := m.store.Job(id)
+	if err != nil || job == nil {
+		return
+	}
+	if job.Status == models.StatusDone || job.Status == models.StatusCancelled {
+		return
+	}
+	settings := m.settings()
+	workDir := filepath.Join(settings.DownloadDir, ".tmp", id)
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		m.fail(job, err)
+		return
+	}
+	m.setStatus(job, models.StatusProbing, "")
+	if job.Kind == "" {
+		probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		probe, err := m.Probe(probeCtx, job.URL)
+		cancel()
+		if err != nil {
+			m.fail(job, err)
+			return
+		}
+		job.Kind = probe.Kind
+	}
+	m.setStatus(job, models.StatusDownloading, "")
+
+	tickDone := make(chan struct{})
+	go m.ticker(ctx, job.ID, r.c, tickDone)
+
+	var p *produced
+	var runErr error
+	switch job.Kind {
+	case "hls":
+		p, runErr = m.runHLS(ctx, job, r.c, workDir)
+	case "dash":
+		p, runErr = m.runDASH(ctx, job, r.c, workDir)
+	case "file":
+		p, runErr = m.runFile(ctx, job, r.c, workDir)
+	default:
+		p, runErr = m.runFFmpeg(ctx, job, r.c, workDir, job.URL)
+	}
+	if runErr == nil {
+		m.setStatus(job, models.StatusMuxing, "")
+		var out string
+		out, runErr = m.finalize(ctx, job, p, workDir)
+		if runErr == nil {
+			m.complete(job, out)
+		}
+	}
+	close(tickDone)
+	if runErr != nil {
+		m.handleFailure(job, runErr)
+	}
+}
+
+func (m *Manager) ticker(ctx context.Context, id string, c *counters, done chan struct{}) {
+	ticker := time.NewTicker(400 * time.Millisecond)
+	defer ticker.Stop()
+	var lastBytes int64
+	var lastAt = time.Now()
+	ticks := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			bytes := c.bytesDone.Load()
+			elapsed := now.Sub(lastAt).Seconds()
+			speed := int64(0)
+			if elapsed > 0 {
+				speed = int64(float64(bytes-lastBytes) / elapsed)
+			}
+			if speed < 0 {
+				speed = 0
+			}
+			c.speed.Store(speed)
+			lastBytes = bytes
+			lastAt = now
+			m.emitProgress(id, c, models.StatusDownloading)
+			ticks++
+			if ticks%5 == 0 {
+				_ = m.store.SetJobProgress(id, bytes, c.bytesTotal.Load(), speed,
+					int(c.segDone.Load()), int(c.segTotal.Load()))
+			}
+		}
+	}
+}
+
+func (m *Manager) emitProgress(id string, c *counters, status string) {
+	p := models.DownloadProgress{ID: id, Status: status, BytesDone: c.bytesDone.Load(),
+		BytesTotal: c.bytesTotal.Load(), SpeedBps: c.speed.Load(),
+		SegmentsDone: int(c.segDone.Load()), SegmentsTotal: int(c.segTotal.Load())}
+	switch {
+	case p.SegmentsTotal > 0:
+		p.Percent = float64(p.SegmentsDone) / float64(p.SegmentsTotal) * 100
+	case p.BytesTotal > 0:
+		p.Percent = float64(p.BytesDone) / float64(p.BytesTotal) * 100
+	}
+	if p.Percent > 100 {
+		p.Percent = 100
+	}
+	if p.BytesTotal > 0 && p.SpeedBps > 0 && p.BytesDone < p.BytesTotal {
+		p.ETASec = int((p.BytesTotal - p.BytesDone) / p.SpeedBps)
+	}
+	m.emit("download:progress", p)
+}
+
+func (m *Manager) setStatus(job *models.Job, status, errMsg string) {
+	job.Status = status
+	job.Error = errMsg
+	_ = m.store.SetJobStatus(job.ID, status, errMsg)
+	m.emitState(job.ID, status, errMsg)
+}
+
+func (m *Manager) emitState(id, status, errMsg string) {
+	m.emit("download:state", models.DownloadState{ID: id, Status: status, Error: errMsg})
+}
+
+func (m *Manager) complete(job *models.Job, out string) {
+	job.Status = models.StatusDone
+	job.OutputPath = out
+	job.Error = ""
+	if info, err := os.Stat(out); err == nil {
+		job.BytesTotal = info.Size()
+		job.BytesDone = info.Size()
+	}
+	_ = m.store.SetJobOutput(job.ID, out)
+	_ = m.store.SetJobProgress(job.ID, job.BytesDone, job.BytesTotal, 0, job.SegmentsTotal, job.SegmentsTotal)
+	_ = m.store.SetJobStatus(job.ID, models.StatusDone, "")
+	m.indexFile(job, out)
+	m.emitState(job.ID, models.StatusDone, "")
+}
+
+func (m *Manager) indexFile(job *models.Job, out string) {
+	file := models.LocalFile{Path: out, TitleID: job.TitleID, Season: job.Season, Episode: job.Episode}
+	if info, err := os.Stat(out); err == nil {
+		file.Size = info.Size()
+	}
+	if m.probeFn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if info, err := m.probeFn(ctx, out); err == nil {
+			file.DurationMs = info.DurationMs
+			file.Width = info.Width
+			file.Height = info.Height
+			file.VCodec = info.VCodec
+			file.ACodec = info.ACodec
+			file.Container = info.Container
+		}
+	}
+	if id, err := m.store.UpsertLocalFile(file); err == nil && job.TitleID != "" {
+		_ = m.store.AttachLocalFile(id, job.TitleID, job.Season, job.Episode, "download")
+	}
+	m.emit("library:changed", models.LibraryChanged{TitleID: job.TitleID})
+}
+
+func (m *Manager) handleFailure(job *models.Job, err error) {
+	m.mu.Lock()
+	wasCancelled := m.cancelled[job.ID]
+	m.mu.Unlock()
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if wasCancelled {
+			m.setStatus(job, models.StatusCancelled, "")
+			m.cleanup(job.ID)
+			return
+		}
+		m.setStatus(job, models.StatusPaused, "")
+		return
+	}
+	m.fail(job, err)
+}
+
+func (m *Manager) fail(job *models.Job, err error) {
+	msg := err.Error()
+	if len(msg) > 500 {
+		msg = msg[:500]
+	}
+	m.setStatus(job, models.StatusFailed, msg)
+}
+
+func (m *Manager) Pause(id string) error {
+	m.mu.Lock()
+	if r, ok := m.runners[id]; ok {
+		r.cancel()
+	}
+	m.mu.Unlock()
+	if job, err := m.store.Job(id); err == nil && job != nil {
+		switch job.Status {
+		case models.StatusQueued, models.StatusProbing:
+			m.setStatus(job, models.StatusPaused, "")
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Resume(id string) error {
+	job, err := m.store.Job(id)
+	if err != nil {
+		return err
+	}
+	if job == nil {
+		return errors.New("задача не найдена")
+	}
+	if job.Status == models.StatusDone {
+		return nil
+	}
+	m.mu.Lock()
+	delete(m.cancelled, id)
+	m.mu.Unlock()
+	if err := m.store.SetJobStatus(id, models.StatusQueued, ""); err != nil {
+		return err
+	}
+	m.emitState(id, models.StatusQueued, "")
+	m.dispatch(id)
+	return nil
+}
+
+func (m *Manager) Cancel(id string) error {
+	job, err := m.store.Job(id)
+	if err != nil || job == nil {
+		return err
+	}
+	m.mu.Lock()
+	m.cancelled[id] = true
+	r, running := m.runners[id]
+	m.mu.Unlock()
+	if running {
+		r.cancel()
+		return nil
+	}
+	m.setStatus(job, models.StatusCancelled, "")
+	m.cleanup(id)
+	return nil
+}
+
+func (m *Manager) Remove(id string, deleteFile bool) error {
+	job, err := m.store.Job(id)
+	if err != nil {
+		return err
+	}
+	if job == nil {
+		return nil
+	}
+	m.mu.Lock()
+	m.cancelled[id] = true
+	if r, ok := m.runners[id]; ok {
+		r.cancel()
+	}
+	m.mu.Unlock()
+	if deleteFile && job.OutputPath != "" {
+		_ = os.Remove(job.OutputPath)
+	}
+	if job.OutputPath != "" {
+		if f, err := m.store.LocalFileByPath(job.OutputPath); err == nil && f != nil {
+			_ = m.store.DeleteLocalFile(f.ID)
+		}
+	}
+	m.cleanup(id)
+	return m.store.DeleteJob(id)
+}
+
+func (m *Manager) Reveal(id string) error {
+	job, err := m.store.Job(id)
+	if err != nil || job == nil {
+		return err
+	}
+	if job.OutputPath == "" {
+		return errors.New("файл ещё не готов")
+	}
+	cmd := exec.Command("explorer.exe", "/select,"+job.OutputPath)
+	applyHidden(cmd)
+	return cmd.Start()
+}
+
+func (m *Manager) cleanup(id string) {
+	dir := filepath.Join(m.settings().DownloadDir, ".tmp", id)
+	_ = os.RemoveAll(dir)
+}
+
+func (m *Manager) TempDirFor(id string) string {
+	return filepath.Join(m.settings().DownloadDir, ".tmp", id)
+}
+
+func (m *Manager) String() string { return fmt.Sprintf("download.Manager(runners=%d)", len(m.runners)) }

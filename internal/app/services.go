@@ -1,0 +1,488 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+
+	"doramaw/internal/models"
+)
+
+const serviceTimeout = 45 * time.Second
+
+func (a *App) ctx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), serviceTimeout)
+}
+
+func maskToken(token string) string {
+	if len(token) <= 8 {
+		return "••••••••"
+	}
+	return token[:4] + "…" + token[len(token)-4:]
+}
+
+func (a *App) settingsView() models.Settings {
+	s := a.Settings()
+	token := a.Store.GetToken()
+	s.TmdbTokenSet = token != ""
+	if token != "" {
+		s.TmdbTokenMasked = maskToken(token)
+	}
+	return s
+}
+
+// SettingsService
+
+type SettingsService struct{ app *App }
+
+func NewSettingsService(a *App) *SettingsService { return &SettingsService{app: a} }
+
+func (s *SettingsService) ServiceName() string { return "Настройки" }
+
+func (s *SettingsService) Get() models.Settings { return s.app.settingsView() }
+
+func (s *SettingsService) Save(in models.Settings) (models.Settings, error) {
+	cur := s.app.Settings()
+	if in.Language != "ru-RU" && in.Language != "en-US" {
+		in.Language = cur.Language
+	}
+	if in.Theme != "system" && in.Theme != "dark" && in.Theme != "light" {
+		in.Theme = cur.Theme
+	}
+	in.MaxJobs = clamp(in.MaxJobs, 1, 6)
+	in.SegmentsPerJob = clamp(in.SegmentsPerJob, 1, 16)
+	in.SpeedLimitKBps = clamp(in.SpeedLimitKBps, 0, 1_000_000)
+	in.MaxHeight = clamp(in.MaxHeight, 0, 2160)
+	in.ImageCacheMB = clamp(in.ImageCacheMB, 64, 8192)
+	if strings.TrimSpace(in.FFmpegPath) == "" {
+		in.FFmpegPath = "ffmpeg"
+	}
+	if strings.TrimSpace(in.FFprobePath) == "" {
+		in.FFprobePath = "ffprobe"
+	}
+	if in.DownloadDir == "" {
+		home, _ := os.UserHomeDir()
+		in.DownloadDir = filepath.Join(home, "Videos", "DoramaW")
+	}
+	in.DownloadDir = filepath.Clean(in.DownloadDir)
+	if err := os.MkdirAll(in.DownloadDir, 0o755); err != nil {
+		return cur, fmt.Errorf("папка загрузок: %w", err)
+	}
+	folders := make([]string, 0, len(in.LibraryFolders))
+	seen := map[string]bool{}
+	for _, f := range in.LibraryFolders {
+		f = filepath.Clean(strings.TrimSpace(f))
+		if f == "" || seen[f] {
+			continue
+		}
+		if info, err := os.Stat(f); err != nil || !info.IsDir() {
+			continue
+		}
+		seen[f] = true
+		folders = append(folders, f)
+	}
+	in.LibraryFolders = folders
+	in.TmdbTokenSet = cur.TmdbTokenSet
+	in.TmdbTokenMasked = ""
+	if err := s.app.Store.SaveSettings(in); err != nil {
+		return cur, err
+	}
+	if err := s.app.Store.SetFolders(folders); err != nil {
+		return cur, err
+	}
+	s.app.SetSettings(in)
+	return s.app.settingsView(), nil
+}
+
+func (s *SettingsService) SetTMDBToken(token string) (models.Settings, error) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return s.ClearTMDBToken()
+	}
+	previous := s.app.Store.GetToken()
+	if err := s.app.Store.SetToken(token); err != nil {
+		return s.app.settingsView(), err
+	}
+	if err := s.app.Catalog.Reload(); err != nil {
+		return s.app.settingsView(), err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := s.app.Catalog.Genres(ctx); err != nil {
+		_ = s.app.Store.SetToken(previous)
+		_ = s.app.Catalog.Reload()
+		return s.app.settingsView(), fmt.Errorf("токен не принят: %w", err)
+	}
+	s.app.Catalog.ClearCache()
+	return s.app.settingsView(), nil
+}
+
+func (s *SettingsService) ClearTMDBToken() (models.Settings, error) {
+	if err := s.app.Store.SetToken(""); err != nil {
+		return s.app.settingsView(), err
+	}
+	_ = s.app.Catalog.Reload()
+	return s.app.settingsView(), nil
+}
+
+func (s *SettingsService) TestTMDB() (string, error) {
+	if s.app.Store.GetToken() == "" {
+		return "Демо-каталог: токен не задан", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	genres, err := s.app.Catalog.Genres(ctx)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("TMDB доступен: %d жанров", len(genres)), nil
+}
+
+func (s *SettingsService) Provider() models.ProviderInfo { return s.app.Catalog.Info() }
+
+func (s *SettingsService) Version() string { return s.app.Version }
+
+func (s *SettingsService) PickFolder(title string) (string, error) {
+	app := s.app.Wails
+	if app == nil {
+		return "", errors.New("приложение ещё не готово")
+	}
+	if title == "" {
+		title = "Выберите папку"
+	}
+	return app.Dialog.OpenFile().SetTitle(title).CanChooseDirectories(true).CanChooseFiles(false).
+		PromptForSingleSelection()
+}
+
+func (s *SettingsService) OpenDataDir() error {
+	return openPath(s.app.DataDir)
+}
+
+// CatalogService
+
+type CatalogService struct{ app *App }
+
+func NewCatalogService(a *App) *CatalogService { return &CatalogService{app: a} }
+
+func (c *CatalogService) ServiceName() string { return "Каталог" }
+
+func (c *CatalogService) Home() (*models.Home, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Home(ctx)
+}
+
+func (c *CatalogService) Search(query string, page int) (models.Page, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Search(ctx, query, page)
+}
+
+func (c *CatalogService) Discover(q models.DiscoverQuery) (models.Page, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Discover(ctx, q)
+}
+
+func (c *CatalogService) Title(id string) (*models.TitleDetails, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Title(ctx, id)
+}
+
+func (c *CatalogService) Season(id string, season int) (*models.Season, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Season(ctx, id, season)
+}
+
+func (c *CatalogService) Person(id string) (*models.Person, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Person(ctx, id)
+}
+
+func (c *CatalogService) Genres() ([]models.Genre, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Genres(ctx)
+}
+
+func (c *CatalogService) Provider() models.ProviderInfo { return c.app.Catalog.Info() }
+
+// LibraryService
+
+type LibraryService struct{ app *App }
+
+func NewLibraryService(a *App) *LibraryService { return &LibraryService{app: a} }
+
+func (l *LibraryService) ServiceName() string { return "Библиотека" }
+
+func (l *LibraryService) Entries() ([]models.LibraryEntry, error) { return l.app.Store.Entries() }
+
+func (l *LibraryService) Entry(titleID string) (*models.LibraryEntry, error) {
+	return l.app.Store.GetEntry(titleID)
+}
+
+func (l *LibraryService) SetStatus(titleID, status string) (*models.LibraryEntry, error) {
+	switch status {
+	case "planned", "watching", "completed", "paused", "dropped":
+	default:
+		return nil, errors.New("неизвестный статус")
+	}
+	return l.app.Store.SetStatus(titleID, status)
+}
+
+func (l *LibraryService) SetRating(titleID string, rating int) (*models.LibraryEntry, error) {
+	return l.app.Store.SetRating(titleID, rating)
+}
+
+func (l *LibraryService) SetNote(titleID, note string) (*models.LibraryEntry, error) {
+	return l.app.Store.SetNote(titleID, note)
+}
+
+func (l *LibraryService) ToggleFavorite(titleID string) (*models.LibraryEntry, error) {
+	return l.app.Store.ToggleFavorite(titleID)
+}
+
+func (l *LibraryService) RemoveEntry(titleID string) error { return l.app.Store.RemoveEntry(titleID) }
+
+func (l *LibraryService) MarkEpisode(titleID string, season, episode int, watched bool) error {
+	return l.app.Store.MarkEpisode(titleID, season, episode, watched)
+}
+
+func (l *LibraryService) SetPosition(titleID string, season, episode int, positionMs, durationMs int64) error {
+	return l.app.Store.SetPosition(titleID, season, episode, positionMs, durationMs)
+}
+
+func (l *LibraryService) Progress(titleID string) (models.Progress, error) {
+	return l.app.Store.GetProgress(titleID)
+}
+
+func (l *LibraryService) WatchedEpisodes(titleID string) ([]string, error) {
+	watched, err := l.app.Store.WatchedEpisodes(titleID)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(watched))
+	for k := range watched {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, nil
+}
+
+func (l *LibraryService) Sources(titleID string, season, episode int) ([]models.Source, error) {
+	return l.app.Store.Sources(titleID, season, episode)
+}
+
+func (l *LibraryService) SaveSource(in models.SourceInput) (*models.Source, error) {
+	if strings.TrimSpace(in.URL) == "" {
+		return nil, errors.New("укажите ссылку")
+	}
+	if in.Kind != "subs" {
+		in.Kind = "voice"
+	}
+	return l.app.Store.SaveSource(in)
+}
+
+func (l *LibraryService) DeleteSource(id int64) error { return l.app.Store.DeleteSource(id) }
+
+func (l *LibraryService) Files() ([]models.LocalFile, error) { return l.app.Store.LocalFiles() }
+
+func (l *LibraryService) FilesForTitle(titleID string) ([]models.LocalFile, error) {
+	return l.app.Store.LocalFilesForTitle(titleID)
+}
+
+func (l *LibraryService) Scan() error { return l.app.ScanAsync() }
+
+func (l *LibraryService) AttachFile(fileID int64, titleID string, season, episode int) (models.LocalFile, error) {
+	if err := l.app.Store.AttachLocalFile(fileID, titleID, season, episode, "manual"); err != nil {
+		return models.LocalFile{}, err
+	}
+	if f, err := l.app.Store.LocalFile(fileID); err == nil && f != nil {
+		return *f, nil
+	}
+	return models.LocalFile{}, errors.New("файл не найден")
+}
+
+func (l *LibraryService) DetachFile(fileID int64) (models.LocalFile, error) {
+	if err := l.app.Store.AttachLocalFile(fileID, "", 0, 0, ""); err != nil {
+		return models.LocalFile{}, err
+	}
+	if f, err := l.app.Store.LocalFile(fileID); err == nil && f != nil {
+		return *f, nil
+	}
+	return models.LocalFile{}, errors.New("файл не найден")
+}
+
+func (l *LibraryService) DeleteFile(fileID int64, deleteFromDisk bool) error {
+	f, err := l.app.Store.LocalFile(fileID)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return nil
+	}
+	if deleteFromDisk {
+		if err := os.Remove(f.Path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return l.app.Store.DeleteLocalFile(fileID)
+}
+
+func (l *LibraryService) Folders() ([]string, error) { return l.app.Store.Folders() }
+
+func (l *LibraryService) AddFolder() ([]string, error) {
+	path, err := pickFolder(l.app, "Папка с видео")
+	if err != nil || path == "" {
+		return l.app.Store.Folders()
+	}
+	if err := l.app.Store.AddFolder(path); err != nil {
+		return nil, err
+	}
+	return l.app.Store.Folders()
+}
+
+func (l *LibraryService) RemoveFolder(path string) ([]string, error) {
+	if err := l.app.Store.RemoveFolder(path); err != nil {
+		return nil, err
+	}
+	return l.app.Store.Folders()
+}
+
+// DownloadService
+
+type DownloadService struct{ app *App }
+
+func NewDownloadService(a *App) *DownloadService { return &DownloadService{app: a} }
+
+func (d *DownloadService) ServiceName() string { return "Загрузки" }
+
+func (d *DownloadService) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
+	d.app.Downloads.Start(ctx)
+	return nil
+}
+
+func (d *DownloadService) ServiceShutdown() error {
+	d.app.Downloads.Stop()
+	return nil
+}
+
+func (d *DownloadService) Probe(url string) (*models.ProbeResult, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return d.app.Downloads.Probe(ctx, url)
+}
+
+func (d *DownloadService) Add(req models.AddDownload) (*models.Job, error) {
+	return d.app.Downloads.Add(req)
+}
+
+func (d *DownloadService) Jobs() ([]models.Job, error) { return d.app.Downloads.Jobs() }
+
+func (d *DownloadService) Pause(id string) error  { return d.app.Downloads.Pause(id) }
+func (d *DownloadService) Resume(id string) error { return d.app.Downloads.Resume(id) }
+func (d *DownloadService) Cancel(id string) error { return d.app.Downloads.Cancel(id) }
+
+func (d *DownloadService) Remove(id string, deleteFile bool) error {
+	return d.app.Downloads.Remove(id, deleteFile)
+}
+
+func (d *DownloadService) Reveal(id string) error { return d.app.Downloads.Reveal(id) }
+
+func (d *DownloadService) PickDownloadDir() (string, error) {
+	path, err := pickFolder(d.app, "Папка загрузок")
+	if err != nil || path == "" {
+		return "", err
+	}
+	settings := d.app.Settings()
+	settings.DownloadDir = path
+	saved, err := NewSettingsService(d.app).Save(settings)
+	if err != nil {
+		return "", err
+	}
+	return saved.DownloadDir, nil
+}
+
+func (d *DownloadService) OpenDownloadsFolder() error {
+	return openPath(d.app.Settings().DownloadDir)
+}
+
+// PlayerService
+
+type PlayerService struct{ app *App }
+
+func NewPlayerService(a *App) *PlayerService { return &PlayerService{app: a} }
+
+func (p *PlayerService) ServiceName() string { return "Плеер" }
+
+func (p *PlayerService) MediaURL(fileID int64) (string, error) {
+	f, err := p.app.Store.LocalFile(fileID)
+	if err != nil {
+		return "", err
+	}
+	if f == nil {
+		return "", errors.New("файл не найден")
+	}
+	if _, err := os.Stat(f.Path); err != nil {
+		return "", errors.New("файл недоступен на диске")
+	}
+	return fmt.Sprintf("/media/%d", fileID), nil
+}
+
+func (p *PlayerService) PlayExternal(fileID int64) error {
+	f, err := p.app.Store.LocalFile(fileID)
+	if err != nil {
+		return err
+	}
+	if f == nil {
+		return errors.New("файл не найден")
+	}
+	return openPath(f.Path)
+}
+
+func (p *PlayerService) OpenURL(url string) error { return openPath(url) }
+
+// helpers
+
+func pickFolder(a *App, title string) (string, error) {
+	if a.Wails == nil {
+		return "", errors.New("приложение ещё не готово")
+	}
+	return a.Wails.Dialog.OpenFile().SetTitle(title).CanChooseDirectories(true).CanChooseFiles(false).
+		PromptForSingleSelection()
+}
+
+func openPath(target string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", target)
+	case "darwin":
+		cmd = exec.Command("open", target)
+	default:
+		cmd = exec.Command("xdg-open", target)
+	}
+	return cmd.Start()
+}
+
+func clamp(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}

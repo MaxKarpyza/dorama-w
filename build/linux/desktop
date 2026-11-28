@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=DoramaW
+Comment=Dorama catalog with downloads
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/doramaw.exe %u
+Terminal=false
+Type=Application
+Icon=doramaw.exe
+Categories=Utility;
+StartupWMClass=doramaw.exe
+
+ 
