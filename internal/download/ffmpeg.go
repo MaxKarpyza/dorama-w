@@ -4,28 +4,62 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"doramaw/internal/media"
 )
 
 // runFFmpeg is the fallback engine: ffmpeg reads the source itself and writes a
 // progressive MP4. Progress is parsed from `-progress pipe:1`.
+// A build without TLS (the bundled Android one) cannot open https URLs, so the
+// source is fetched by Go and ffmpeg gets a local file.
 func (m *Manager) runFFmpeg(ctx context.Context, job *Job, c *counters, workDir, srcURL string) (*produced, error) {
 	bin := m.ffmpegPath()
-	if _, err := exec.LookPath(bin); err != nil {
+	if !media.Exists(bin) {
 		return nil, fmt.Errorf("ffmpeg не найден (%s): укажите путь в настройках", bin)
+	}
+	input := srcURL
+	local := false
+	if isHTTPURL(srcURL) && !m.ffmpegSupportsHTTPS(bin) {
+		src := filepath.Join(workDir, "ffmpeg.input")
+		if err := m.fetchToFile(ctx, job, c, src, srcURL); err != nil {
+			return nil, fmt.Errorf("источник для ffmpeg: %w", err)
+		}
+		input = src
+		local = true
 	}
 	out := filepath.Join(workDir, "ffmpeg.mp4")
 	args := []string{
 		"-hide_banner", "-nostdin", "-y", "-progress", "pipe:1",
-		"-i", srcURL,
+	}
+	// -headers is an option of the http protocol and breaks a local file input.
+	if !local && len(job.Headers) > 0 {
+		var hb strings.Builder
+		for k, v := range job.Headers {
+			hb.WriteString(k + ": " + v + "\r\n")
+		}
+		args = append(args, "-headers", hb.String())
+	}
+	args = append(args,
+		"-i", input,
 		"-c", "copy", "-movflags", "+faststart",
 		out,
-	}
+	)
 	cmd := exec.CommandContext(ctx, bin, args...)
 	applyHidden(cmd)
+	env := media.CmdEnv()
+	if job.Proxy != "" {
+		env = append(env,
+			"http_proxy="+job.Proxy, "https_proxy="+job.Proxy,
+			"HTTP_PROXY="+job.Proxy, "HTTPS_PROXY="+job.Proxy)
+	}
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -50,8 +84,11 @@ func (m *Manager) runFFmpeg(ctx context.Context, job *Job, c *counters, workDir,
 				lastTimeUs = v
 			}
 		case "total_size":
-			if v, err := strconv.ParseInt(value, 10, 64); err == nil {
-				c.bytesDone.Store(v)
+			// A local source is already counted by the downloader.
+			if !local {
+				if v, err := strconv.ParseInt(value, 10, 64); err == nil {
+					c.bytesDone.Store(v)
+				}
 			}
 		}
 	}

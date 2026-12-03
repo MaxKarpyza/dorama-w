@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/time/rate"
 
+	"doramaw/internal/media"
 	"doramaw/internal/models"
 	"doramaw/internal/store"
 )
@@ -47,6 +48,10 @@ type Manager struct {
 	probeFn  ProbeFunc
 	keyCache keyCache
 
+	// OnState is called after every job status change (Android keeps the
+	// foreground service in sync with the queue through it).
+	OnState func()
+
 	mu        sync.Mutex
 	runners   map[string]*runner
 	cancelled map[string]bool
@@ -54,6 +59,14 @@ type Manager struct {
 	active    atomic.Int32
 	limiter   atomic.Pointer[rate.Limiter]
 	wg        sync.WaitGroup
+
+	proxyMu      sync.Mutex
+	proxyClients map[string]*http.Client
+
+	// protoCache remembers for every ffmpeg binary whether it can open https
+	// URLs on its own.
+	protoMu    sync.Mutex
+	protoCache map[string]bool
 }
 
 func NewManager(st *store.Store, settings func() models.Settings, emit func(string, any)) *Manager {
@@ -67,12 +80,14 @@ func NewManager(st *store.Store, settings func() models.Settings, emit func(stri
 		ForceAttemptHTTP2:     true,
 	}
 	m := &Manager{
-		store:     st,
-		settings:  settings,
-		emit:      emit,
-		runners:   map[string]*runner{},
-		cancelled: map[string]bool{},
-		client:    &http.Client{Transport: transport},
+		store:        st,
+		settings:     settings,
+		emit:         emit,
+		runners:      map[string]*runner{},
+		cancelled:    map[string]bool{},
+		proxyClients: map[string]*http.Client{},
+		protoCache:   map[string]bool{},
+		client:       &http.Client{Transport: transport},
 	}
 	m.ApplySettings()
 	return m
@@ -95,8 +110,35 @@ func (m *Manager) ApplySettings() {
 	m.limiter.Store(rate.NewLimiter(bytesPerSec, burst))
 }
 
-func (m *Manager) doer() *httpDoer {
-	return &httpDoer{client: m.client, limiter: m.limiter.Load()}
+// clientFor returns the shared client, or a cached per-proxy client.
+func (m *Manager) clientFor(proxy string) *http.Client {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" {
+		return m.client
+	}
+	m.proxyMu.Lock()
+	defer m.proxyMu.Unlock()
+	if c, ok := m.proxyClients[proxy]; ok {
+		return c
+	}
+	base, ok := m.client.Transport.(*http.Transport)
+	if !ok {
+		return m.client
+	}
+	u, err := url.Parse(proxy)
+	if err != nil || u.Host == "" {
+		return m.client
+	}
+	t := base.Clone()
+	t.Proxy = http.ProxyURL(u)
+	c := &http.Client{Transport: t}
+	m.proxyClients[proxy] = c
+	return c
+}
+
+// doerFor carries per-job headers (Referer and friends) on every request.
+func (m *Manager) doerFor(h map[string]string, proxy string) *httpDoer {
+	return &httpDoer{client: m.clientFor(proxy), limiter: m.limiter.Load(), headers: h}
 }
 
 // pickDefaultVariant returns the requested variant, or the best one that fits
@@ -138,6 +180,9 @@ func pickDefaultVariant(list []models.Variant, id string, maxHeight int) models.
 func (m *Manager) ffmpegPath() string {
 	p := m.settings().FFmpegPath
 	if p == "" {
+		p = media.DefaultFFmpeg()
+	}
+	if p == "" {
 		p = "ffmpeg"
 	}
 	return p
@@ -146,6 +191,10 @@ func (m *Manager) ffmpegPath() string {
 func (m *Manager) Start(ctx context.Context) {
 	m.ctx = ctx
 	m.ApplySettings()
+	go func() {
+		m.CleanupStaleTemp()
+		m.NormalizeDownloads()
+	}()
 	jobs, err := m.store.UnfinishedJobs()
 	if err != nil {
 		return
@@ -195,7 +244,7 @@ func (m *Manager) Add(req models.AddDownload) (*models.Job, error) {
 		}
 		ctx, cancel := context.WithTimeout(baseCtx, 45*time.Second)
 		defer cancel()
-		probe, err := m.Probe(ctx, url)
+		probe, err := m.ProbeHeadersProxy(ctx, url, req.Headers, req.Proxy)
 		if err != nil {
 			return nil, err
 		}
@@ -219,7 +268,8 @@ func (m *Manager) Add(req models.AddDownload) (*models.Job, error) {
 	job := models.Job{
 		ID: uuid.NewString(), TitleID: req.TitleID, TitleName: titleName,
 		Season: req.Season, Episode: req.Episode, Label: label,
-		URL: url, Kind: kind, VariantID: variant.ID, Variant: variant, Status: models.StatusQueued,
+		Translation: req.Translation, Conflict: req.Conflict,
+		URL: url, Headers: req.Headers, Proxy: req.Proxy, Kind: kind, VariantID: variant.ID, Variant: variant, Status: models.StatusQueued,
 	}
 	if err := m.store.CreateJob(job); err != nil {
 		return nil, err
@@ -300,10 +350,11 @@ func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
 		m.fail(job, err)
 		return
 	}
+	defer m.cleanupIfFinal(job)
 	m.setStatus(job, models.StatusProbing, "")
 	if job.Kind == "" {
 		probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		probe, err := m.Probe(probeCtx, job.URL)
+		probe, err := m.ProbeHeadersProxy(probeCtx, job.URL, nil, job.Proxy)
 		cancel()
 		if err != nil {
 			m.fail(job, err)
@@ -406,6 +457,9 @@ func (m *Manager) setStatus(job *models.Job, status, errMsg string) {
 
 func (m *Manager) emitState(id, status, errMsg string) {
 	m.emit("download:state", models.DownloadState{ID: id, Status: status, Error: errMsg})
+	if m.OnState != nil {
+		m.OnState()
+	}
 }
 
 func (m *Manager) complete(job *models.Job, out string) {
@@ -541,8 +595,6 @@ func (m *Manager) Remove(id string, deleteFile bool) error {
 	m.mu.Unlock()
 	if deleteFile && job.OutputPath != "" {
 		_ = os.Remove(job.OutputPath)
-	}
-	if job.OutputPath != "" {
 		if f, err := m.store.LocalFileByPath(job.OutputPath); err == nil && f != nil {
 			_ = m.store.DeleteLocalFile(f.ID)
 		}
@@ -551,17 +603,22 @@ func (m *Manager) Remove(id string, deleteFile bool) error {
 	return m.store.DeleteJob(id)
 }
 
-func (m *Manager) Reveal(id string) error {
-	job, err := m.store.Job(id)
-	if err != nil || job == nil {
+func (m *Manager) Clear() error {
+	jobs, err := m.store.Jobs()
+	if err != nil {
 		return err
 	}
-	if job.OutputPath == "" {
-		return errors.New("файл ещё не готов")
+	for _, job := range jobs {
+		switch job.Status {
+		case models.StatusDone, models.StatusFailed, models.StatusCancelled:
+		default:
+			continue
+		}
+		if err := m.Remove(job.ID, false); err != nil {
+			return err
+		}
 	}
-	cmd := exec.Command("explorer.exe", "/select,"+job.OutputPath)
-	applyHidden(cmd)
-	return cmd.Start()
+	return nil
 }
 
 func (m *Manager) cleanup(id string) {
@@ -574,3 +631,26 @@ func (m *Manager) TempDirFor(id string) string {
 }
 
 func (m *Manager) String() string { return fmt.Sprintf("download.Manager(runners=%d)", len(m.runners)) }
+
+// PauseAllAndWait pauses every unfinished job and waits until all runners
+// have stopped, so files in the download dir are no longer written to.
+func (m *Manager) PauseAllAndWait() {
+	jobs, _ := m.store.UnfinishedJobs()
+	m.mu.Lock()
+	for _, j := range jobs {
+		if r, ok := m.runners[j.ID]; ok {
+			r.cancel()
+		}
+	}
+	m.mu.Unlock()
+	m.wg.Wait()
+	for _, j := range jobs {
+		_ = m.store.SetJobStatus(j.ID, models.StatusPaused, "")
+		m.emitState(j.ID, models.StatusPaused, "")
+	}
+}
+
+// EmitMove reports folder-move progress to the frontend.
+func (m *Manager) EmitMove(p models.DirMoveProgress) {
+	m.emit("download:move", p)
+}

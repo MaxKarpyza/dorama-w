@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Монохромный слой для тематических иконок Android 13+.
+  Система сама перекрашивает слой, поэтому цвет только белый.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:scaleX="0.082"
+        android:scaleY="0.082"
+        android:translateX="16.485"
+        android:translateY="12.18">
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:fillType="evenOdd"
+            android:pathData="M 186,200 H 302 A 34,34 0 0 1 336,234 V 786 A 34,34 0 0 1 302,820 H 186 A 34,34 0 0 1 152,786 V 234 A 34,34 0 0 1 186,200 Z M 220,268 H 264 A 24,24 0 0 1 288,292 V 340 A 24,24 0 0 1 264,364 H 220 A 24,24 0 0 1 196,340 V 292 A 24,24 0 0 1 220,268 Z M 220,424 H 264 A 24,24 0 0 1 288,448 V 496 A 24,24 0 0 1 264,520 H 220 A 24,24 0 0 1 196,496 V 448 A 24,24 0 0 1 220,424 Z M 220,580 H 264 A 24,24 0 0 1 288,604 V 652 A 24,24 0 0 1 264,676 H 220 A 24,24 0 0 1 196,652 V 604 A 24,24 0 0 1 220,580 Z M 196,820 V 760 A 24,24 0 0 1 220,736 H 264 A 24,24 0 0 1 288,760 V 820 Z" />
+
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M 432,356 L 740,510 L 432,664 Z"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeLineJoin="round"
+            android:strokeWidth="48" />
+    </group>
+</vector>

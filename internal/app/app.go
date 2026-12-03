@@ -11,12 +11,14 @@ import (
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"doramaw/internal/adrama"
 	"doramaw/internal/catalog"
 	"doramaw/internal/download"
 	"doramaw/internal/library"
 	"doramaw/internal/logfile"
 	"doramaw/internal/media"
 	"doramaw/internal/models"
+	"doramaw/internal/resolve"
 	"doramaw/internal/store"
 )
 
@@ -27,6 +29,7 @@ type App struct {
 	Downloads *download.Manager
 	Tools     *media.Tools
 	Scanner   *library.Scanner
+	Resolver  *resolve.Resolver
 
 	DataDir  string
 	CacheDir string
@@ -37,11 +40,30 @@ type App struct {
 	mu       sync.RWMutex
 	settings models.Settings
 
+	// fgMu/fgActive guard the Android foreground service state.
+	fgMu     sync.Mutex
+	fgActive bool
+
 	scanning sync.Mutex
+
+	subOnce   sync.Once
+	subCancel context.CancelFunc
+	subCtx    context.Context
+	subWg     sync.WaitGroup
+	subMu     sync.Mutex
+
+	proxyMu        sync.Mutex
+	proxyByHost    map[string]string
+	proxyFailedAt  map[string]time.Time
+	preferredProxy string
+	httpByProxy    map[string]*http.Client
+	proxies        []adrama.VideoProxy
+	proxiesAt      time.Time
 }
 
 func New(dataDir, version string) (*App, error) {
-	a := &App{DataDir: dataDir, CacheDir: filepath.Join(dataDir, "cache"), Version: version}
+	a := &App{DataDir: dataDir, CacheDir: filepath.Join(dataDir, "cache"), Version: version,
+		proxyByHost: map[string]string{}, proxyFailedAt: map[string]time.Time{}, httpByProxy: map[string]*http.Client{}}
 	if err := os.MkdirAll(filepath.Join(dataDir, "cache", "images"), 0o755); err != nil {
 		return nil, err
 	}
@@ -51,12 +73,16 @@ func New(dataDir, version string) (*App, error) {
 	if err := logfile.Init(dataDir); err != nil {
 		return nil, err
 	}
+	logfile.RedirectPanicLog(dataDir)
 	st, err := store.Open(filepath.Join(dataDir, "db", "doramaw.db"))
 	if err != nil {
 		return nil, fmt.Errorf("база данных: %w", err)
 	}
 	a.Store = st
 	a.settings = st.GetSettings()
+	if err := a.setupPlatform(); err != nil {
+		return nil, err
+	}
 
 	httpClient := &http.Client{Transport: &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
@@ -68,7 +94,16 @@ func New(dataDir, version string) (*App, error) {
 		ForceAttemptHTTP2:     true,
 	}}
 
-	a.Catalog = catalog.NewService(st, a.Settings, httpClient, filepath.Join(a.CacheDir, "images"))
+	a.Catalog = catalog.NewService(st, a.Settings, httpClient, dataDir, filepath.Join(a.CacheDir, "images"))
+	// Метаданные лежат в кэше до суток, а разбор ответов сервера между
+	// сборками меняется: при смене версии или схемы разбора кэш сбрасываем,
+	// иначе битые данные (пустые карточки, потерянные поля) висят до
+	// истечения срока.
+	marker := version + "/" + catalog.CacheSchema
+	if st.CacheVersion() != marker {
+		a.Catalog.ClearCache()
+		_ = st.SetCacheVersion(marker)
+	}
 	a.Tools = &media.Tools{FFmpeg: a.settings.FFmpegPath, FFprobe: a.settings.FFprobePath}
 	a.Downloads = download.NewManager(st, a.Settings, a.emit)
 	a.Downloads.SetProbe(func(ctx context.Context, path string) (download.FileInfo, error) {
@@ -79,6 +114,8 @@ func New(dataDir, version string) (*App, error) {
 		return download.FileInfo{DurationMs: info.DurationMs, Width: info.Width, Height: info.Height,
 			VCodec: info.VCodec, ACodec: info.ACodec, Container: info.Container}, nil
 	})
+	a.Downloads.OnState = a.syncForeground
+	a.Resolver = resolve.New(a.Catalog.Client(), httpClient)
 	a.Scanner = &library.Scanner{Store: st, Tools: a.Tools, Emit: func(p models.ScanProgress) {
 		a.emit("scan:progress", p)
 	}}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"doramaw/internal/media"
 	"doramaw/internal/models"
 )
 
@@ -21,6 +22,19 @@ type produced struct {
 	FMP4         bool
 	Progressive  bool
 	DurationMs   int64
+}
+
+// TargetPath returns the final file path for a release episode before any
+// collision renaming. It mirrors the directory layout used by finalize.
+func TargetPath(downloadDir, titleName string, season, episode int) string {
+	if downloadDir == "" {
+		downloadDir = "."
+	}
+	dir := downloadDir
+	if name := sanitizeName(titleName); name != "" {
+		dir = filepath.Join(downloadDir, name)
+	}
+	return filepath.Join(dir, EpisodeFileName(titleName, season, episode))
 }
 
 // finalize remuxes the downloaded parts into a single MP4 in the downloads folder.
@@ -47,7 +61,23 @@ func (m *Manager) finalize(ctx context.Context, job *models.Job, p *produced, wo
 		p.VideoPath = outMuxed
 	}
 
-	finalPath := uniquePath(filepath.Join(outDir, base+".mp4"))
+	finalPath := filepath.Join(outDir, base+".mp4")
+	switch job.Conflict {
+	case "overwrite":
+		// Replace the existing video and drop its stale subtitles.
+		if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		_ = os.Remove(strings.TrimSuffix(finalPath, filepath.Ext(finalPath)) + ".vtt")
+	case "translation":
+		if t := sanitizeName(job.Translation); t != "" {
+			finalPath = uniquePath(filepath.Join(outDir, base+" ["+t+"].mp4"))
+		} else {
+			finalPath = uniquePath(finalPath)
+		}
+	default:
+		finalPath = uniquePath(finalPath)
+	}
 	if err := moveFile(p.VideoPath, finalPath); err != nil {
 		return "", err
 	}
@@ -60,7 +90,7 @@ func (m *Manager) finalize(ctx context.Context, job *models.Job, p *produced, wo
 
 func (m *Manager) mux(ctx context.Context, p *produced, dst string) error {
 	bin := m.ffmpegPath()
-	if _, err := exec.LookPath(bin); err != nil {
+	if !media.Exists(bin) {
 		if p.FMP4 && p.AudioPath == "" {
 			return moveFile(p.VideoPath, dst)
 		}
@@ -87,6 +117,9 @@ func (m *Manager) mux(ctx context.Context, p *produced, dst string) error {
 		full = append(full, dst)
 		cmd := exec.CommandContext(ctx, bin, full...)
 		applyHidden(cmd)
+		if env := media.CmdEnv(); len(env) > 0 {
+			cmd.Env = append(os.Environ(), env...)
+		}
 		var stderr limitedBuffer
 		cmd.Stderr = &stderr
 		if err := cmd.Run(); err != nil {
@@ -110,20 +143,12 @@ func (m *Manager) mux(ctx context.Context, p *produced, dst string) error {
 func jobBaseName(job *models.Job) string {
 	title := job.TitleName
 	if title == "" {
-		title = job.Label
+		title = titleFromLabel(job.Label)
 	}
 	if title == "" {
 		title = urlBaseName(job.URL)
 	}
-	title = sanitizeName(title)
-	switch {
-	case job.Season > 0 && job.Episode > 0:
-		return fmt.Sprintf("%s S%02dE%02d", title, job.Season, job.Episode)
-	case job.Episode > 0:
-		return fmt.Sprintf("%s E%02d", title, job.Episode)
-	default:
-		return title
-	}
+	return EpisodeBaseName(title, job.Season, job.Episode)
 }
 
 func urlBaseName(raw string) string {

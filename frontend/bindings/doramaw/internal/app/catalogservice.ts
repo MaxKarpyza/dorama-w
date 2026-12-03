@@ -9,6 +9,10 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // @ts-ignore: Unused imports
 import * as models$0 from "../models/models.js";
 
+export function Countries(): $CancellablePromise<models$0.Genre[] | null> {
+    return $Call.ByID(1365402640);
+}
+
 export function Discover(q: models$0.DiscoverQuery): $CancellablePromise<models$0.Page> {
     return $Call.ByID(3182510377, q);
 }
@@ -37,6 +41,18 @@ export function Season(id: string, season: number): $CancellablePromise<models$0
     return $Call.ByID(3321075011, id, season);
 }
 
+export function Sorts(): $CancellablePromise<models$0.SortOption[] | null> {
+    return $Call.ByID(988865823);
+}
+
+export function Tags(group: string): $CancellablePromise<models$0.Tag[] | null> {
+    return $Call.ByID(2450332719, group);
+}
+
 export function Title(id: string): $CancellablePromise<models$0.TitleDetails | null> {
     return $Call.ByID(3062137664, id);
+}
+
+export function Years(): $CancellablePromise<number[] | null> {
+    return $Call.ByID(3262491576);
 }

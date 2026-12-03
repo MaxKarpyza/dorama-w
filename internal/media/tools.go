@@ -22,16 +22,18 @@ func (t *Tools) Available() bool {
 	if t == nil {
 		return false
 	}
-	return lookup(t.FFprobe) && lookup(t.FFmpeg)
+	return Exists(t.FFprobe) && Exists(t.FFmpeg)
 }
 
-func lookup(bin string) bool {
+// Exists reports whether a binary is available: an absolute path is checked
+// on disk (on Android the bundled binaries live in the native lib dir), a
+// name is looked up in PATH.
+func Exists(bin string) bool {
 	if bin == "" {
 		return false
 	}
 	if filepath.IsAbs(bin) {
-		st, err := os.Stat(bin)
-		return err == nil && !st.IsDir()
+		return existsPath(bin)
 	}
 	_, err := exec.LookPath(bin)
 	return err == nil
@@ -46,6 +48,9 @@ func errNotFound(name string) error {
 func Run(ctx context.Context, bin string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.SysProcAttr = sysProcAttr()
+	if env := CmdEnv(); len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

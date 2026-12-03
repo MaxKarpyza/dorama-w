@@ -3,13 +3,46 @@
 
 export interface AddDownload {
     "url": string;
+    "headers": { [_ in string]?: string } | null;
     "kind": string;
     "variant": Variant;
     "titleId": string;
     "season": number;
     "episode": number;
     "label": string;
+    "translation": string;
+
+    /**
+     * "", "overwrite", "number", "translation"
+     */
+    "conflict": string;
     "sourceId": number;
+}
+
+/**
+ * BatchDownload queues several episodes of one release at once.
+ */
+export interface BatchDownload {
+    "titleId": string;
+    "season": number;
+    "episodes": number[] | null;
+    "translationId": number;
+    "sourceId": number;
+    "maxQuality": number;
+    "label": string;
+
+    /**
+     * "", "overwrite", "number", "translation"
+     */
+    "conflict": string;
+}
+
+/**
+ * BatchResult reports per-episode outcomes of a batch queueing request.
+ */
+export interface BatchResult {
+    "queued": string[] | null;
+    "failed": {"episode": number, "error": string}[] | null;
 }
 
 export interface CastMember {
@@ -20,15 +53,39 @@ export interface CastMember {
     "order": number;
 }
 
+/**
+ * CatalogFilters — сохранённые фильтры страницы каталога.
+ */
+export interface CatalogFilters {
+    "countries": string[] | null;
+    "genre": number;
+    "yearFrom": string;
+    "yearTo": string;
+    "sort": string;
+    "blOnly": boolean;
+    "hideNoEpisodes": boolean;
+
+    /**
+     * "" | movie | series
+     */
+    "kind": string;
+}
+
 export interface DiscoverQuery {
     "countries": string[] | null;
     "genres": number[] | null;
+    "tags": number[] | null;
     "yearFrom": number;
     "yearTo": number;
     "sort": string;
     "page": number;
     "query": string;
     "includeAdult": boolean;
+
+    /**
+     * "" | movie | series | miniseries
+     */
+    "kind": string;
 }
 
 export interface DownloadProgress {
@@ -50,6 +107,7 @@ export interface DownloadState {
 }
 
 export interface Episode {
+    "id": string;
     "season": number;
     "number": number;
     "name": string;
@@ -57,6 +115,52 @@ export interface Episode {
     "airDate": string;
     "runtime": number;
     "stillPath": string;
+
+    /**
+     * voice | subtitles | auto_subtitles
+     */
+    "types": string[] | null;
+}
+
+/**
+ * EpisodeAir — запланированная дата выхода одной серии.
+ */
+export interface EpisodeAir {
+    "season": number;
+    "episode": number;
+
+    /**
+     * YYYY-MM-DD
+     */
+    "date": string;
+}
+
+/**
+ * ExistingFile reports a download target file that is already on disk.
+ */
+export interface ExistingFile {
+    "titleId": string;
+    "season": number;
+    "episode": number;
+    "path": string;
+}
+
+/**
+ * FolderEntry is a directory row of the in-app folder browser.
+ */
+export interface FolderEntry {
+    "name": string;
+    "path": string;
+}
+
+/**
+ * FolderListing lists the subdirectories of a folder; an empty path lists
+ * the storage roots (Parent is empty for roots).
+ */
+export interface FolderListing {
+    "path": string;
+    "parent": string;
+    "dirs": FolderEntry[] | null;
 }
 
 export interface Genre {
@@ -85,10 +189,18 @@ export interface Job {
     "id": string;
     "titleId": string;
     "titleName": string;
+    "episodeId": number;
     "season": number;
     "episode": number;
     "label": string;
+    "translation": string;
+
+    /**
+     * "", "overwrite", "number", "translation"
+     */
+    "conflict": string;
     "url": string;
+    "headers": { [_ in string]?: string } | null;
     "kind": string;
     "variantId": string;
     "variant": Variant;
@@ -132,6 +244,7 @@ export interface LocalFile {
     "path": string;
     "titleId": string;
     "titleName": string;
+    "posterPath": string;
     "season": number;
     "episode": number;
     "size": number;
@@ -183,7 +296,7 @@ export interface Progress {
 
 export interface ProviderInfo {
     /**
-     * tmdb | demo
+     * provider id, e.g. adrama
      */
     "id": string;
 
@@ -191,7 +304,6 @@ export interface ProviderInfo {
      * human readable
      */
     "name": string;
-    "hasToken": boolean;
     "notice": string;
 }
 
@@ -218,6 +330,17 @@ export interface Season {
     "episodes": Episode[] | null;
 }
 
+/**
+ * SeasonOverview describes which voices, subtitles and original audio a season
+ * has and how many episodes each track covers.
+ */
+export interface SeasonOverview {
+    "season": number;
+    "episodes": number;
+    "types": TypeStat[] | null;
+    "translations": TranslationStat[] | null;
+}
+
 export interface SeasonSummary {
     "season": number;
     "name": string;
@@ -228,12 +351,9 @@ export interface SeasonSummary {
 }
 
 /**
- * Settings are user preferences. The TMDB token is handled separately and never
- * returned to the frontend in clear text.
+ * Settings are user preferences.
  */
 export interface Settings {
-    "tmdbTokenSet": boolean;
-    "tmdbTokenMasked": string;
     "language": string;
     "includeAdult": boolean;
     "theme": string;
@@ -247,6 +367,16 @@ export interface Settings {
     "libraryFolders": string[] | null;
     "imageCacheMB": number;
     "autoResume": boolean;
+    "catalogFilters"?: CatalogFilters | null;
+}
+
+/**
+ * SortOption is a catalog sort the provider accepts in DiscoverQuery.Sort.
+ */
+export interface SortOption {
+    "id": string;
+    "name": string;
+    "default": boolean;
 }
 
 export interface Source {
@@ -277,6 +407,42 @@ export interface SourceInput {
     "priority": number;
 }
 
+/**
+ * Subscription is a release the app watches for new episodes. When a matching
+ * episode appears it is queued for download automatically.
+ */
+export interface Subscription {
+    "titleId": string;
+    "titleName": string;
+    "posterPath": string;
+    "translationId": number;
+    "sourceId": number;
+    "season": number;
+    "fromEpisode": number;
+    "maxQuality": number;
+    "enabled": boolean;
+    "lastEpisode": number;
+    "createdAt": string;
+    "updatedAt": string;
+    "lastCheckAt": string;
+    "lastError": string;
+}
+
+export interface SubscriptionInput {
+    "titleId": string;
+    "translationId": number;
+    "sourceId": number;
+    "season": number;
+    "fromEpisode": number;
+    "maxQuality": number;
+}
+
+export interface Tag {
+    "id": number;
+    "name": string;
+    "group": string;
+}
+
 export interface Title {
     "id": string;
     "provider": string;
@@ -295,6 +461,12 @@ export interface Title {
     "voteCount": number;
     "seasons": number;
     "episodes": number;
+    "year": number;
+
+    /**
+     * movie | series | miniseries
+     */
+    "kind": string;
 }
 
 export interface TitleDetails {
@@ -315,6 +487,12 @@ export interface TitleDetails {
     "voteCount": number;
     "seasons": number;
     "episodes": number;
+    "year": number;
+
+    /**
+     * movie | series | miniseries
+     */
+    "kind": string;
     "tagline": string;
     "runtime": number;
     "networks": string[] | null;
@@ -327,6 +505,67 @@ export interface TitleDetails {
     "watchProviders": WatchProvider[] | null;
     "trailerUrl": string;
     "contentRating": string;
+    "translations": Translation[] | null;
+
+    /**
+     * Schedule — даты выхода серий (график для онгоингов).
+     */
+    "schedule": EpisodeAir[] | null;
+
+    /**
+     * PosterLarge — постер в полном разрешении: в списках приходит уменьшенный.
+     */
+    "posterLarge": string;
+}
+
+/**
+ * Translation is a dub/subtrack of a release. Its Sources are the video
+ * locations that can be resolved into a stream.
+ */
+export interface Translation {
+    "id": number;
+    "title": string;
+
+    /**
+     * voice | subtitles | auto_subtitles
+     */
+    "type": string;
+    "sources": TranslationSource[] | null;
+}
+
+export interface TranslationSource {
+    "sourceId": number;
+    "sourceName": string;
+    "url": string;
+    "linkId": number;
+    "episodeId": number;
+    "downloadable": boolean;
+    "priority": number;
+}
+
+/**
+ * TranslationStat is one voice/subtitle track with season-wide coverage.
+ */
+export interface TranslationStat {
+    "id": number;
+    "title": string;
+
+    /**
+     * voice | subtitles | auto_subtitles | original
+     */
+    "type": string;
+    "episodes": number;
+    "total": number;
+    "numbers": number[] | null;
+    "sources": TranslationSource[] | null;
+}
+
+/**
+ * TypeStat reports how many episodes have tracks of one kind.
+ */
+export interface TypeStat {
+    "type": string;
+    "episodes": number;
 }
 
 export interface Variant {

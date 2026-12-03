@@ -1,17 +1,17 @@
 {
-	"fixed": {
-		"file_version": "0.1.0",
-		"product_version": "0.1.0"
-	},
-	"info": {
-		"0409": {
-			"FileVersion": "0.1.0",
-			"ProductVersion": "0.1.0",
-			"CompanyName": "DoramaW",
-			"FileDescription": "Dorama catalog with downloads",
-			"LegalCopyright": "(c) 2026 DoramaW",
-			"ProductName": "DoramaW",
-			"Comments": "This is a comment"
-		}
-	}
+  "fixed": {
+    "file_version": "0.2.39",
+    "product_version": "0.2.39"
+  },
+  "info": {
+    "0409": {
+      "FileVersion": "0.2.39",
+      "ProductVersion": "0.2.39",
+      "CompanyName": "DoramaW",
+      "FileDescription": "Dorama catalog with downloads",
+      "LegalCopyright": "(c) 2026 DoramaW",
+      "ProductName": "DoramaW",
+      "Comments": "This is a comment"
+    }
+  }
 }

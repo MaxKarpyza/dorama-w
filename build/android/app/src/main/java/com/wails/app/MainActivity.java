@@ -15,6 +15,7 @@ import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -22,6 +23,7 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Log;
+import android.view.View;
 import android.webkit.ConsoleMessage;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -31,10 +33,18 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.webkit.WebViewAssetLoader;
 
 import org.json.JSONObject;
@@ -93,7 +103,15 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Edge-to-edge на всех версиях: окно растягивается под системные панели,
+        // отступы приходят через insets и применяются к корневому контейнеру
+        // (WebView сам поглощает insets, поэтому слушатель на нём бесполезен).
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(R.layout.activity_main);
+        applyWindowInsets(findViewById(R.id.main_container));
+
+        // Тёмное приложение: иконки статус-бара и навигации должны быть светлыми.
+        applySystemBarAppearance();
 
         String devURL = WailsBridge.devServerURL(this);
         if (devURL != null) devServer = Uri.parse(devURL);
@@ -107,12 +125,24 @@ public class MainActivity extends AppCompatActivity {
 
         // Load the application
         loadApplication();
+
+        // Android 13+: жест «назад» и системная кнопка идут через OnBackInvokedCallback,
+        // минуя onBackPressed. Без него Back завершал активность, даже если WebView
+        // может вернуться назад.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWebView() {
         webView = findViewById(R.id.webview);
         bridge.setWebView(webView);
+
+        // Фон WebView тёмный: пока страница не отрисована, он показывает
+        // собственный белый фон, и между нативной заставкой и UI вспыхивает белое.
+        webView.setBackgroundColor(0xFF0B0B0D);
 
         // Configure WebView settings
         WebSettings settings = webView.getSettings();
@@ -206,6 +236,14 @@ public class MainActivity extends AppCompatActivity {
                         return serveCaptureFile(path.substring("/__capture__/".length()), request);
                     }
 
+                    // Local media files: /__file/<base64url(absolute path)>.
+                    // WebViewAssetLoader drops the query string, so the path travels
+                    // in the URL itself. The file lives on the device, so it is served
+                    // from disk both in release and in dev-server mode.
+                    if (path != null && path.startsWith("/__file/")) {
+                        return serveLocalFile(path.substring("/__file/".length()), request);
+                    }
+
                     // Vite serves its own HTTP headers and WebSocket endpoint.
                     if (devServer != null && !request.getUrl().getHost().equals(WAILS_HOST)) {
                         return super.shouldInterceptRequest(view, request);
@@ -230,7 +268,7 @@ public class MainActivity extends AppCompatActivity {
         });
 
         // Add JavaScript interface for Go communication
-        webView.addJavascriptInterface(new WailsJSBridge(bridge, webView), "wails");
+        webView.addJavascriptInterface(new WailsJSBridge(bridge, webView, this), "wails");
 
         // A WebChromeClient is required for HTML <input type="file"> elements to
         // work; without onShowFileChooser the WebView silently ignores clicks on
@@ -276,6 +314,39 @@ public class MainActivity extends AppCompatActivity {
         String url = devServer != null ? devServer.toString() + "/" : WAILS_SCHEME + "://" + WAILS_HOST + "/";
         if (DEBUG) Log.d(TAG, "Loading URL: " + url);
         webView.loadUrl(url);
+    }
+
+    /**
+     * Применяет отступы системных панелей к WebView. Окно всегда edge-to-edge
+     * (на Android 15+ при targetSdk 35+ это принудительно), поэтому содержимое
+     * уходит под статус-бар и жест-панель навигации. Android WebView отдаёт
+     * в CSS нулевые env(safe-area-inset-*), так что отступы применяются
+     * нативно. Отступ снизу включает IME: при decorFitsSystemWindows=false окно
+     * не ресайзится под клавиатуру, её высота приходит только через insets.
+     */
+    private void applyWindowInsets(View view) {
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, windowInsets) -> {
+            Insets insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout()
+                    | WindowInsetsCompat.Type.ime());
+            v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+            return windowInsets;
+        });
+        ViewCompat.requestApplyInsets(view);
+    }
+
+    /**
+     * Иконки статус-бара и навигации: приложение тёмное (фон @color/wails_background),
+     * поэтому у системных панелей должны быть светлые (белые) иконки.
+     * Тема DayNight на светлой системе выставила бы тёмные иконки поверх
+     * тёмного фона — снимаем флаги APPEARANCE_LIGHT_*.
+     */
+    private void applySystemBarAppearance() {
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        // Тёмный фон приложения: у системных панелей светлые (белые) иконки.
+        controller.setAppearanceLightStatusBars(false);
+        controller.setAppearanceLightNavigationBars(false);
     }
 
     /**
@@ -487,6 +558,131 @@ public class MainActivity extends AppCompatActivity {
             if (n > 0) remaining -= n;
             return n;
         }
+    }
+
+    /**
+     * Отдаёт локальный файл с диска с поддержкой HTTP Range — иначе <video>
+     * грузит ролик целиком в память и не умеет перематывать.
+     * Путь приходит в base64url прямо в URL (WebViewAssetLoader теряет query).
+     */
+    private WebResourceResponse serveLocalFile(String encodedPath, WebResourceRequest request) {
+        try {
+            File file = new File(decodeBase64Url(encodedPath));
+            if (!isReadableMedia(file)) {
+                return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                        new java.util.HashMap<>(), new java.io.ByteArrayInputStream(new byte[0]));
+            }
+            String mime = mimeForName(file.getName());
+            long length = file.length();
+
+            java.util.Map<String, String> reqHeaders = request.getRequestHeaders();
+            String range = reqHeaders != null ? reqHeaders.get("Range") : null;
+            if (range == null && reqHeaders != null) range = reqHeaders.get("range");
+
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            headers.put("Accept-Ranges", "bytes");
+            headers.put("Cache-Control", "no-store");
+
+            boolean head = "HEAD".equalsIgnoreCase(request.getMethod());
+
+            if (range != null && range.startsWith("bytes=")) {
+                long start = 0, end = length - 1;
+                String spec = range.substring(6).trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    try {
+                        if (dash > 0) start = Long.parseLong(spec.substring(0, dash).trim());
+                        String e = spec.substring(dash + 1).trim();
+                        if (!e.isEmpty()) end = Long.parseLong(e);
+                    } catch (NumberFormatException ignored) { }
+                }
+                if (start < 0) start = 0;
+                if (end >= length) end = length - 1;
+                if (start > end || start >= length) {
+                    // Запрошенный диапазон за пределами файла.
+                    headers.put("Content-Range", "bytes */" + length);
+                    return new WebResourceResponse("text/plain", "UTF-8", 416,
+                            "Range Not Satisfiable", headers,
+                            new java.io.ByteArrayInputStream(new byte[0]));
+                }
+                long count = end - start + 1;
+                headers.put("Content-Range", "bytes " + start + "-" + end + "/" + length);
+                headers.put("Content-Length", String.valueOf(count));
+                if (head) {
+                    return new WebResourceResponse(mime, null, 206, "Partial Content",
+                            headers, new java.io.ByteArrayInputStream(new byte[0]));
+                }
+                java.io.InputStream in = new java.io.FileInputStream(file);
+                long toSkip = start;
+                while (toSkip > 0) {
+                    long s = in.skip(toSkip);
+                    if (s <= 0) break;
+                    toSkip -= s;
+                }
+                return new WebResourceResponse(mime, null, 206, "Partial Content",
+                        headers, new LimitedInputStream(in, count));
+            }
+
+            headers.put("Content-Length", String.valueOf(length));
+            if (head) {
+                return new WebResourceResponse(mime, null, 200, "OK", headers,
+                        new java.io.ByteArrayInputStream(new byte[0]));
+            }
+            return new WebResourceResponse(mime, null, 200, "OK", headers,
+                    new java.io.FileInputStream(file));
+        } catch (Exception e) {
+            Log.e(TAG, "serveLocalFile failed", e);
+            return new WebResourceResponse("text/plain", "UTF-8", 500, "Error",
+                    new java.util.HashMap<>(), new java.io.ByteArrayInputStream(new byte[0]));
+        }
+    }
+
+    /** Декодирует base64url (без паддинга) в строку UTF-8. */
+    private static String decodeBase64Url(String value) {
+        String s = value.replace('-', '+').replace('_', '/');
+        int pad = (4 - s.length() % 4) % 4;
+        for (int i = 0; i < pad; i++) s += "=";
+        byte[] raw = Base64.decode(s, Base64.DEFAULT);
+        return new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Проверяет, что файл можно отдавать: обычный читаемый файл, не системный
+     * каталог (/proc, /sys, /data/data чужого приложения).
+     */
+    private static boolean isReadableMedia(File file) {
+        if (!file.exists() || !file.isFile() || !file.canRead()) return false;
+        try {
+            String path = file.getCanonicalPath();
+            return !path.startsWith("/proc/") && !path.startsWith("/sys/")
+                    && !path.startsWith("/dev/");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** MIME-тип по расширению имени файла. */
+    static String mimeForName(String name) {
+        String n = name.toLowerCase();
+        if (n.endsWith(".mp4") || n.endsWith(".m4v")) return "video/mp4";
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".ts")) return "video/mp2t";
+        if (n.endsWith(".m4s")) return "video/mp4";
+        if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".webp")) return "image/webp";
+        return "application/octet-stream";
+    }
+
+    /** MIME-тип видео по расширению; для неизвестного расширения — video/*. */
+    static String videoMimeForName(String name) {
+        String n = name.toLowerCase();
+        if (n.endsWith(".mp4") || n.endsWith(".m4v")) return "video/mp4";
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".ts")) return "video/mp2t";
+        if (n.endsWith(".webm")) return "video/webm";
+        return "video/*";
     }
 
     /**
@@ -925,6 +1121,9 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+        }
         super.onDestroy();
         unregisterSystemEventReceivers();
         if (bridge != null) {
@@ -937,10 +1136,38 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onBackPressed() {
+        goBackOrFinish();
+    }
+
+    /** Время последнего Back, когда WebView уже не может вернуться назад. */
+    private long lastRootBackAt = 0;
+
+    /**
+     * Back: сначала возвращаемся по истории WebView, на корне — подтверждение
+     * выхода (два нажатия подряд за две секунды закрывают приложение).
+     */
+    private void goBackOrFinish() {
         if (webView != null && webView.canGoBack()) {
             webView.goBack();
-        } else {
-            super.onBackPressed();
+            lastRootBackAt = 0;
+            return;
         }
+        long now = SystemClock.elapsedRealtime();
+        if (lastRootBackAt > 0 && now - lastRootBackAt < 2000) {
+            finishAffinity();
+            return;
+        }
+        lastRootBackAt = now;
+        Toast.makeText(this, "Нажмите «Назад» ещё раз, чтобы выйти",
+                Toast.LENGTH_SHORT).show();
     }
+
+    // Android 13+: жест «назад» и системная кнопка идут через OnBackInvokedCallback,
+    // минуя onBackPressed.
+    private final OnBackInvokedCallback backCallback = new OnBackInvokedCallback() {
+        @Override
+        public void onBackInvoked() {
+            goBackOrFinish();
+        }
+    };
 }

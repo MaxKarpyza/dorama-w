@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Фон адаптивной иконки: тёмный тёплый градиент подложки приложения. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:angle="270"
+        android:startColor="#3F2F2B"
+        android:centerColor="#241C1D"
+        android:endColor="#121015"
+        android:type="linear" />
+</shape>

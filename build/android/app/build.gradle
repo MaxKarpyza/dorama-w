@@ -11,11 +11,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.wails.app"
-        minSdk = 21
+        applicationId = "ru.doramaw.app"
+        minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 30
+        versionName = "0.2.36"
 
         // Configure supported ABIs
         ndk {
@@ -67,10 +67,27 @@ android {
     }
 
     // Packaging options
-    packagingOptions {
+    packaging {
         // Don't strip Go symbols in debug builds
         doNotStrip '*/arm64-v8a/libwails.so'
         doNotStrip '*/x86_64/libwails.so'
+        // ffmpeg/ffprobe and their shared dependencies
+        doNotStrip '*/arm64-v8a/libffmpeg.so'
+        doNotStrip '*/x86_64/libffmpeg.so'
+        doNotStrip '*/arm64-v8a/libffprobe.so'
+        doNotStrip '*/x86_64/libffprobe.so'
+        doNotStrip '*/arm64-v8a/libav*.so'
+        doNotStrip '*/x86_64/libav*.so'
+        doNotStrip '*/arm64-v8a/libsw*.so'
+        doNotStrip '*/x86_64/libsw*.so'
+        doNotStrip '*/arm64-v8a/libc++_shared.so'
+        doNotStrip '*/x86_64/libc++_shared.so'
+
+        jniLibs {
+            // Native libraries must be extracted to disk, otherwise they cannot
+            // be executed (ffmpeg/ffprobe) and dlopen fails.
+            useLegacyPackaging = true
+        }
     }
 }
 

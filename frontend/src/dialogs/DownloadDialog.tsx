@@ -84,6 +84,7 @@ export default function DownloadDialog({
     try {
       const selected = variants.find((v) => v.id === variantId) ?? variants[0];
       await Downloads.Add({
+        headers: {},
         url: url.trim(),
         kind: probe?.kind ?? "",
         variant: selected ?? {
@@ -103,6 +104,8 @@ export default function DownloadDialog({
         season,
         episode,
         label: label.trim() || titleName || probe?.suggestedName || "",
+        translation: "",
+        conflict: "",
         sourceId: 0,
       });
       toast("Задача добавлена в загрузки", "ok");

@@ -34,10 +34,7 @@ func (a *App) AssetHandler(assets embed.FS) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			if !strings.HasPrefix(src, "demo:") {
-				src = "/" + src
-			}
-			if !a.Catalog.Images().Serve(w, r, size, src) {
+			if !a.Catalog.Images().Serve(w, r, size, "/"+src) {
 				http.NotFound(w, r)
 			}
 		case strings.HasPrefix(p, "/media/"):

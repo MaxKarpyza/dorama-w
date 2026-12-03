@@ -346,7 +346,7 @@ func atoi(s string) int {
 // runHLS downloads an HLS VOD playlist into workDir.
 func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, workDir string) (*produced, error) {
 	settings := m.settings()
-	doer := m.doer()
+	doer := m.doerFor(job.Headers, job.Proxy)
 	playlistURL := job.Variant.URL
 	if playlistURL == "" {
 		playlistURL = job.URL
@@ -434,7 +434,7 @@ func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, work
 	}
 
 	if subURL != "" {
-		subPath, err := m.downloadSubtitles(ctx, subURL, filepath.Join(workDir, "subtitles.vtt"))
+		subPath, err := m.downloadSubtitles(ctx, job.Headers, job.Proxy, subURL, filepath.Join(workDir, "subtitles.vtt"))
 		if err == nil && subPath != "" {
 			res.SubtitlePath = subPath
 		}
@@ -470,7 +470,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	if segs[0].Map != nil && segs[0].Map.URL != "" {
 		initPath := filepath.Join(dir, "000000-init")
 		if err := withRetry(ctx, 3, func() error {
-			_, err := m.fetchSegment(ctx, segs[0].Map.URL, segs[0].Map.RangeStart, segs[0].Map.RangeEnd, nil, initPath)
+			_, err := m.fetchSegment(ctx, job.Headers, job.Proxy, segs[0].Map.URL, segs[0].Map.RangeStart, segs[0].Map.RangeEnd, nil, initPath)
 			return err
 		}); err != nil {
 			return nil, fmt.Errorf("init-сегмент: %w", err)
@@ -523,7 +523,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	if workers > 16 {
 		workers = 16
 	}
-	doer := m.doer()
+	doer := m.doerFor(job.Headers, job.Proxy)
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -552,7 +552,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 					return
 				}
 			}
-			n, err := m.fetchSegment(workCtx, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
+			n, err := m.fetchSegment(workCtx, job.Headers, job.Proxy, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
 				if keyData == nil {
 					return data, nil
 				}
@@ -664,8 +664,8 @@ func decryptAES128(data, key, iv []byte) ([]byte, error) {
 
 // fetchSegment downloads one segment (optionally a byte range), applies transform
 // and writes the result atomically to dst.
-func (m *Manager) fetchSegment(ctx context.Context, segURL string, rangeStart, rangeEnd int64, transform func([]byte) ([]byte, error), dst string) (int64, error) {
-	doer := m.doer()
+func (m *Manager) fetchSegment(ctx context.Context, headers map[string]string, proxy string, segURL string, rangeStart, rangeEnd int64, transform func([]byte) ([]byte, error), dst string) (int64, error) {
+	doer := m.doerFor(headers, proxy)
 	var size int64
 	err := withRetry(ctx, 3, func() error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, segURL, nil)
@@ -709,8 +709,8 @@ func (m *Manager) fetchSegment(ctx context.Context, segURL string, rangeStart, r
 }
 
 // downloadSubtitles saves a WebVTT subtitle track (plain file or HLS playlist).
-func (m *Manager) downloadSubtitles(ctx context.Context, subURL, dst string) (string, error) {
-	doer := m.doer()
+func (m *Manager) downloadSubtitles(ctx context.Context, headers map[string]string, proxy string, subURL, dst string) (string, error) {
+	doer := m.doerFor(headers, proxy)
 	body, err := doer.fetchString(ctx, subURL, nil, 8<<20)
 	if err != nil {
 		return "", err
@@ -736,7 +736,7 @@ func (m *Manager) downloadSubtitles(ctx context.Context, subURL, dst string) (st
 		var parts []string
 		for i, seg := range pl.Segments {
 			p := filepath.Join(filepath.Dir(dst), fmt.Sprintf("sub-%06d", i))
-			if _, err := m.fetchSegment(ctx, seg.URL, seg.RangeStart, seg.RangeEnd, nil, p); err != nil {
+			if _, err := m.fetchSegment(ctx, headers, proxy, seg.URL, seg.RangeStart, seg.RangeEnd, nil, p); err != nil {
 				return "", err
 			}
 			parts = append(parts, p)

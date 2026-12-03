@@ -1,8 +1,15 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Settings } from "../../bindings/doramaw/internal/models/models.js";
-import { Downloads, Player, Settings as SettingsApi, errorText } from "../api";
+import { Downloads, Settings as SettingsApi, errorText, on } from "../api";
+type DirMoveProgress = {
+  phase: "preparing" | "moving" | "done" | "error";
+  done: number;
+  total: number;
+  error?: string;
+};
 import { useApp } from "../context";
 import { Icon, useToast } from "../components";
+import { isAndroid, pickFolder } from "../platform";
 
 const THEMES = [
   { value: "system", label: "Как в системе" },
@@ -21,12 +28,79 @@ const HEIGHTS = [
 export default function SettingsPage() {
   const { settings, provider, version, refresh } = useApp();
   const toast = useToast();
+  const android = isAndroid();
   const [form, setForm] = useState<Settings | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [token, setToken] = useState("");
-  const [tokenBusy, setTokenBusy] = useState(false);
   const [testResult, setTestResult] = useState("");
+  const [testBusy, setTestBusy] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const [moveProgress, setMoveProgress] = useState("");
+  const [allFiles, setAllFiles] = useState(false);
+  // Папка, из которой переносим: после успешного переноса спрашиваем,
+  // удалить ли её.
+  const movedFrom = useRef("");
+
+  // Доступ ко всем файлам выдаётся в системных настройках: статус узнаём
+  // при возврате в приложение.
+  useEffect(() => {
+    if (!android) return;
+    const check = () => setAllFiles(!!window.wails?.hasAllFilesAccess?.());
+    const onVisible = () => {
+      if (document.visibilityState === "visible") check();
+    };
+    check();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", check);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", check);
+    };
+  }, [android]);
+
+  useEffect(
+    () =>
+      on<DirMoveProgress>("download:move", (p) => {
+        if (p.phase === "moving") {
+          setMoving(true);
+          setMoveProgress(`Перенос файлов ${p.done} из ${p.total}…`);
+        } else if (p.phase === "preparing") {
+          setMoving(true);
+          setMoveProgress("Останавливаем загрузки…");
+        } else if (p.phase === "done" || p.phase === "error") {
+          setMoving(false);
+          setMoveProgress("");
+          if (p.phase === "error") {
+            toast(`Ошибка переноса: ${p.error}`, "error");
+          } else if (p.error) {
+            toast(`Папка изменена, но ${p.error}`, "error");
+          } else {
+            toast(`Файлы перенесены: ${p.total}`, "ok");
+            const oldDir = movedFrom.current;
+            movedFrom.current = "";
+            if (oldDir && p.total > 0) {
+              if (
+                window.confirm(
+                  `Удалить старую папку?\n\n${oldDir}\n\nФайлы уже перенесены в новую папку.`,
+                )
+              ) {
+                Downloads.DeleteOldFolder(oldDir)
+                  .then(() => toast("Старая папка удалена", "ok"))
+                  .catch((err) =>
+                    toast(
+                      `Старая папка не удалена: ${errorText(err)}`,
+                      "error",
+                    ),
+                  );
+              }
+            }
+          }
+          refresh();
+        }
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   useEffect(() => {
     if (settings && (!form || !dirty)) {
@@ -57,21 +131,14 @@ export default function SettingsPage() {
     }
   };
 
-  const saveToken = async () => {
-    if (!token.trim()) return;
-    setTokenBusy(true);
-    setTestResult("");
+  const testProvider = async () => {
+    setTestBusy(true);
     try {
-      const saved = await SettingsApi.SetTMDBToken(token.trim());
-      setForm({ ...saved, libraryFolders: saved.libraryFolders ?? [] });
-      setDirty(false);
-      setToken("");
-      await refresh();
-      toast("Токен TMDB сохранён", "ok");
+      setTestResult(await SettingsApi.TestProvider());
     } catch (err) {
-      toast(errorText(err), "error");
+      setTestResult(errorText(err));
     } finally {
-      setTokenBusy(false);
+      setTestBusy(false);
     }
   };
 
@@ -80,7 +147,6 @@ export default function SettingsPage() {
       <div className="page-head">
         <div>
           <h1 className="page-title">Настройки</h1>
-          <p className="page-sub">Каталог, загрузки, библиотека и плеер.</p>
         </div>
         <div className="inline">
           {dirty ? (
@@ -97,81 +163,57 @@ export default function SettingsPage() {
         </div>
       </div>
 
+      {android ? (
+        <div className="panel" style={{ marginBottom: 14 }}>
+          <div className="panel-title">Доступ ко всем файлам</div>
+          <p className="panel-hint">
+            Без этого разрешения приложение видит только свою папку. С
+            разрешением можно выбирать папки с видео и складывать загрузки в
+            любой каталог памяти устройства.
+          </p>
+          <div className="rows">
+            <div className="form-row">
+              <div className="form-row-label">
+                <b>Статус</b>
+                <span>Чтение файлов вне папки приложения</span>
+              </div>
+              <div className="inline">
+                <span className={allFiles ? "" : "subtle"}>
+                  {allFiles ? "Доступ разрешён" : "Доступ не выдан"}
+                </span>
+                <button
+                  className="btn small"
+                  onClick={() => window.wails?.requestAllFilesAccess?.()}
+                >
+                  Разрешить
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       <div className="panel" style={{ marginBottom: 14 }}>
         <div className="panel-title">Каталог</div>
         <p className="panel-hint">
-          Данные приходят из TMDB. Без токена работает демо-каталог.
+          Метаданные, серии и источники видео приходят с сервера ADrama.
           Региональных фильтров нет; скрывать 18+ можно вручную.
         </p>
         <div className="rows">
           <div className="form-row">
             <div className="form-row-label">
-              <b>Токен TMDB</b>
-              <span>«API Read Access Token» из настроек аккаунта TMDB</span>
+              <b>Провайдер</b>
+              <span>Активный каталог</span>
             </div>
             <div>
               <div className="inline">
-                <input
-                  className="input"
-                  style={{ maxWidth: 420 }}
-                  type="password"
-                  placeholder={
-                    form.tmdbTokenSet ? form.tmdbTokenMasked : "вставьте токен"
-                  }
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                />
-                <button
-                  className="btn"
-                  onClick={saveToken}
-                  disabled={tokenBusy || !token.trim()}
-                >
-                  {tokenBusy ? "Проверяем…" : "Сохранить токен"}
-                </button>
-                {form.tmdbTokenSet ? (
-                  <button
-                    className="btn danger"
-                    onClick={async () => {
-                      try {
-                        const saved = await SettingsApi.ClearTMDBToken();
-                        setForm({
-                          ...saved,
-                          libraryFolders: saved.libraryFolders ?? [],
-                        });
-                        await refresh();
-                        setTestResult("");
-                        toast("Токен удалён, включён демо-каталог", "ok");
-                      } catch (err) {
-                        toast(errorText(err), "error");
-                      }
-                    }}
-                  >
-                    Удалить
-                  </button>
-                ) : null}
-              </div>
-              <div className="inline" style={{ marginTop: 10 }}>
+                <span>{provider?.name ?? "—"}</span>
                 <button
                   className="btn small"
-                  onClick={async () => {
-                    try {
-                      setTestResult(await SettingsApi.TestTMDB());
-                    } catch (err) {
-                      setTestResult(errorText(err));
-                    }
-                  }}
+                  onClick={testProvider}
+                  disabled={testBusy}
                 >
-                  Проверить соединение
-                </button>
-                <button
-                  className="btn small ghost"
-                  onClick={() =>
-                    Player.OpenURL(
-                      "https://www.themoviedb.org/settings/api",
-                    ).catch(() => {})
-                  }
-                >
-                  <Icon name="external" size={13} /> Где взять токен
+                  {testBusy ? "Проверяем…" : "Проверить связь"}
                 </button>
               </div>
               {testResult ? (
@@ -273,16 +315,22 @@ export default function SettingsPage() {
                 className="btn"
                 onClick={async () => {
                   try {
-                    const dir = await Downloads.PickDownloadDir();
-                    if (dir) {
-                      const saved = await SettingsApi.Get();
-                      setForm({
-                        ...saved,
-                        libraryFolders: saved.libraryFolders ?? [],
-                      });
-                      setDirty(false);
-                      await refresh();
-                    }
+                    const dir = android
+                      ? await pickFolder("Папка загрузок")
+                      : await Downloads.PickDownloadDir();
+                    if (!dir) return;
+                    const current = android
+                      ? await SettingsApi.Save({
+                          ...(await SettingsApi.Get()),
+                          downloadDir: dir,
+                        })
+                      : await SettingsApi.Get();
+                    setForm({
+                      ...current,
+                      libraryFolders: current.libraryFolders ?? [],
+                    });
+                    setDirty(false);
+                    await refresh();
                   } catch (err) {
                     toast(errorText(err), "error");
                   }
@@ -290,8 +338,40 @@ export default function SettingsPage() {
               >
                 Выбрать…
               </button>
+              <button
+                className="btn"
+                disabled={moving}
+                title="Сменить папку и перенести скачанные файлы"
+                onClick={async () => {
+                  try {
+                    const dir = await pickFolder("Новая папка загрузок");
+                    if (!dir) return;
+                    movedFrom.current =
+                      settings?.downloadDir ?? form.downloadDir;
+                    setMoving(true);
+                    setMoveProgress("Готовим перенос…");
+                    await Downloads.MoveDownloadDir(dir);
+                  } catch (err) {
+                    setMoving(false);
+                    setMoveProgress("");
+                    toast(errorText(err), "error");
+                  }
+                }}
+              >
+                Перенести…
+              </button>
             </div>
           </div>
+
+          {moving ? (
+            <div className="form-row">
+              <div className="form-row-label">
+                <b>Перенос папки</b>
+                <span>Загрузки приостановлены до конца переноса</span>
+              </div>
+              <span className="subtle">{moveProgress}</span>
+            </div>
+          ) : null}
 
           <div className="form-row">
             <div className="form-row-label">
@@ -379,31 +459,35 @@ export default function SettingsPage() {
             </label>
           </div>
 
-          <div className="form-row">
-            <div className="form-row-label">
-              <b>ffmpeg</b>
-              <span>Склейка и ремукс; путь или имя в PATH</span>
-            </div>
-            <input
-              className="input"
-              style={{ maxWidth: 420 }}
-              value={form.ffmpegPath}
-              onChange={(e) => patch({ ffmpegPath: e.target.value })}
-            />
-          </div>
+          {android ? null : (
+            <>
+              <div className="form-row">
+                <div className="form-row-label">
+                  <b>ffmpeg</b>
+                  <span>Склейка и ремукс; путь или имя в PATH</span>
+                </div>
+                <input
+                  className="input"
+                  style={{ maxWidth: 420 }}
+                  value={form.ffmpegPath}
+                  onChange={(e) => patch({ ffmpegPath: e.target.value })}
+                />
+              </div>
 
-          <div className="form-row">
-            <div className="form-row-label">
-              <b>ffprobe</b>
-              <span>Метаданные файлов</span>
-            </div>
-            <input
-              className="input"
-              style={{ maxWidth: 420 }}
-              value={form.ffprobePath}
-              onChange={(e) => patch({ ffprobePath: e.target.value })}
-            />
-          </div>
+              <div className="form-row">
+                <div className="form-row-label">
+                  <b>ffprobe</b>
+                  <span>Метаданные файлов</span>
+                </div>
+                <input
+                  className="input"
+                  style={{ maxWidth: 420 }}
+                  value={form.ffprobePath}
+                  onChange={(e) => patch({ ffprobePath: e.target.value })}
+                />
+              </div>
+            </>
+          )}
         </div>
       </div>
 
@@ -455,7 +539,7 @@ export default function SettingsPage() {
                 className="btn small"
                 onClick={async () => {
                   try {
-                    const dir = await SettingsApi.PickFolder("Папка с видео");
+                    const dir = await pickFolder("Папка с видео");
                     if (dir && !(form.libraryFolders ?? []).includes(dir)) {
                       patch({
                         libraryFolders: [...(form.libraryFolders ?? []), dir],
@@ -486,6 +570,25 @@ export default function SettingsPage() {
               onChange={(e) => patch({ imageCacheMB: Number(e.target.value) })}
             />
           </div>
+          <div className="form-row">
+            <div className="form-row-label">
+              <b>Кэш каталога</b>
+              <span>Ответы API, 6 часов</span>
+            </div>
+            <button
+              className="btn small"
+              onClick={async () => {
+                try {
+                  await SettingsApi.ClearCache();
+                  toast("Кэш каталога очищен", "ok");
+                } catch (err) {
+                  toast(errorText(err), "error");
+                }
+              }}
+            >
+              <Icon name="refresh" size={13} /> Очистить кэш каталога
+            </button>
+          </div>
         </div>
       </div>
 
@@ -497,53 +600,26 @@ export default function SettingsPage() {
               <b>Версия</b>
               <span>DoramaW</span>
             </div>
-            <span className="mono">v{version || "0.1.0"}</span>
+            <span className="mono">v{version || "0.2.0"}</span>
           </div>
-          <div className="form-row">
-            <div className="form-row-label">
-              <b>Каталог</b>
-              <span>Активный провайдер</span>
-            </div>
-            <span>
-              {provider?.name ?? "—"}
-              {provider?.hasToken ? " · токен задан" : " · демо"}
-            </span>
-          </div>
-          <div className="form-row">
-            <div className="form-row-label">
-              <b>Данные</b>
-              <span>База, кэш и логи</span>
-            </div>
-            <button
-              className="btn small"
-              onClick={() =>
-                SettingsApi.OpenDataDir().catch((err) =>
-                  toast(errorText(err), "error"),
-                )
-              }
-            >
-              <Icon name="folder" size={13} /> Открыть папку данных
-            </button>
-          </div>
-          <div className="form-row">
-            <div className="form-row-label">
-              <b>Атрибуция</b>
-              <span>Обязательна по условиям TMDB</span>
-            </div>
-            <div className="subtle">
-              This product uses the TMDB API but is not endorsed or certified by
-              TMDB.{" "}
-              <a
-                href="#"
-                onClick={(e) => {
-                  e.preventDefault();
-                  Player.OpenURL("https://www.themoviedb.org").catch(() => {});
-                }}
+          {android ? null : (
+            <div className="form-row">
+              <div className="form-row-label">
+                <b>Данные</b>
+                <span>База, кэш и логи</span>
+              </div>
+              <button
+                className="btn small"
+                onClick={() =>
+                  SettingsApi.OpenDataDir().catch((err) =>
+                    toast(errorText(err), "error"),
+                  )
+                }
               >
-                themoviedb.org
-              </a>
+                <Icon name="folder" size={13} /> Открыть папку данных
+              </button>
             </div>
-          </div>
+          )}
           <div className="form-row">
             <div className="form-row-label">
               <b>Загрузки</b>

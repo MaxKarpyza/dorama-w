@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { LocalFile } from "../../bindings/doramaw/internal/models/models.js";
 import { Library, Player, errorText } from "../api";
 import { ErrorBox, Icon, Modal, Spinner, useToast } from "../components";
+import { playExternal } from "../platform";
 
 export default function PlayerModal({
   file,
@@ -53,7 +54,7 @@ export default function PlayerModal({
             className="btn ghost"
             onClick={async () => {
               try {
-                await Player.PlayExternal(file.id);
+                await playExternal(file.id, file.path);
               } catch (err) {
                 toast(errorText(err), "error");
               }
@@ -80,6 +81,7 @@ export default function PlayerModal({
             src={url}
             controls
             autoPlay
+            playsInline
             onTimeUpdate={() => savePosition()}
             onPause={() => savePosition(true)}
           />

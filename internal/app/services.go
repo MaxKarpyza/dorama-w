@@ -5,15 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"doramaw/internal/media"
 	"doramaw/internal/models"
 )
 
@@ -23,21 +22,8 @@ func (a *App) ctx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), serviceTimeout)
 }
 
-func maskToken(token string) string {
-	if len(token) <= 8 {
-		return "••••••••"
-	}
-	return token[:4] + "…" + token[len(token)-4:]
-}
-
 func (a *App) settingsView() models.Settings {
-	s := a.Settings()
-	token := a.Store.GetToken()
-	s.TmdbTokenSet = token != ""
-	if token != "" {
-		s.TmdbTokenMasked = maskToken(token)
-	}
-	return s
+	return a.Settings()
 }
 
 // SettingsService
@@ -64,14 +50,13 @@ func (s *SettingsService) Save(in models.Settings) (models.Settings, error) {
 	in.MaxHeight = clamp(in.MaxHeight, 0, 2160)
 	in.ImageCacheMB = clamp(in.ImageCacheMB, 64, 8192)
 	if strings.TrimSpace(in.FFmpegPath) == "" {
-		in.FFmpegPath = "ffmpeg"
+		in.FFmpegPath = defaultFFmpegPath()
 	}
 	if strings.TrimSpace(in.FFprobePath) == "" {
-		in.FFprobePath = "ffprobe"
+		in.FFprobePath = defaultFFprobePath()
 	}
 	if in.DownloadDir == "" {
-		home, _ := os.UserHomeDir()
-		in.DownloadDir = filepath.Join(home, "Videos", "DoramaW")
+		in.DownloadDir = models.DefaultDownloadDir()
 	}
 	in.DownloadDir = filepath.Clean(in.DownloadDir)
 	if err := os.MkdirAll(in.DownloadDir, 0o755); err != nil {
@@ -91,8 +76,6 @@ func (s *SettingsService) Save(in models.Settings) (models.Settings, error) {
 		folders = append(folders, f)
 	}
 	in.LibraryFolders = folders
-	in.TmdbTokenSet = cur.TmdbTokenSet
-	in.TmdbTokenMasked = ""
 	if err := s.app.Store.SaveSettings(in); err != nil {
 		return cur, err
 	}
@@ -103,48 +86,35 @@ func (s *SettingsService) Save(in models.Settings) (models.Settings, error) {
 	return s.app.settingsView(), nil
 }
 
-func (s *SettingsService) SetTMDBToken(token string) (models.Settings, error) {
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return s.ClearTMDBToken()
+// SaveCatalogFilters persists catalog page filters without touching other settings.
+func (s *SettingsService) SaveCatalogFilters(in models.CatalogFilters) (models.Settings, error) {
+	cur := s.app.Settings()
+	if in.Countries == nil {
+		in.Countries = []string{}
 	}
-	previous := s.app.Store.GetToken()
-	if err := s.app.Store.SetToken(token); err != nil {
-		return s.app.settingsView(), err
+	cur.CatalogFilters = &in
+	if err := s.app.Store.SaveSettings(cur); err != nil {
+		return cur, err
 	}
-	if err := s.app.Catalog.Reload(); err != nil {
-		return s.app.settingsView(), err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if _, err := s.app.Catalog.Genres(ctx); err != nil {
-		_ = s.app.Store.SetToken(previous)
-		_ = s.app.Catalog.Reload()
-		return s.app.settingsView(), fmt.Errorf("токен не принят: %w", err)
-	}
-	s.app.Catalog.ClearCache()
+	s.app.SetSettings(cur)
 	return s.app.settingsView(), nil
 }
 
-func (s *SettingsService) ClearTMDBToken() (models.Settings, error) {
-	if err := s.app.Store.SetToken(""); err != nil {
-		return s.app.settingsView(), err
-	}
-	_ = s.app.Catalog.Reload()
-	return s.app.settingsView(), nil
-}
-
-func (s *SettingsService) TestTMDB() (string, error) {
-	if s.app.Store.GetToken() == "" {
-		return "Демо-каталог: токен не задан", nil
-	}
+// TestProvider checks that the active catalog responds.
+func (s *SettingsService) TestProvider() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	genres, err := s.app.Catalog.Genres(ctx)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("TMDB доступен: %d жанров", len(genres)), nil
+	return fmt.Sprintf("ADrama доступен: %d жанров", len(genres)), nil
+}
+
+// ClearCache drops cached catalog responses (not artwork).
+func (s *SettingsService) ClearCache() error {
+	s.app.Catalog.ClearCache()
+	return nil
 }
 
 func (s *SettingsService) Provider() models.ProviderInfo { return s.app.Catalog.Info() }
@@ -218,6 +188,30 @@ func (c *CatalogService) Genres() ([]models.Genre, error) {
 }
 
 func (c *CatalogService) Provider() models.ProviderInfo { return c.app.Catalog.Info() }
+
+func (c *CatalogService) Countries() ([]models.Genre, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Countries(ctx)
+}
+
+func (c *CatalogService) Tags(group string) ([]models.Tag, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Tags(ctx, group)
+}
+
+func (c *CatalogService) Sorts() ([]models.SortOption, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Sorts(ctx)
+}
+
+func (c *CatalogService) Years() ([]int, error) {
+	ctx, cancel := c.app.ctx()
+	defer cancel()
+	return c.app.Catalog.Years(ctx)
+}
 
 // LibraryService
 
@@ -297,7 +291,19 @@ func (l *LibraryService) SaveSource(in models.SourceInput) (*models.Source, erro
 
 func (l *LibraryService) DeleteSource(id int64) error { return l.app.Store.DeleteSource(id) }
 
-func (l *LibraryService) Files() ([]models.LocalFile, error) { return l.app.Store.LocalFiles() }
+func (l *LibraryService) Files() ([]models.LocalFile, error) {
+	files, err := l.app.Store.LocalFiles()
+	if err != nil {
+		return nil, err
+	}
+	// Files deleted outside the app are dropped from the list for good.
+	for _, f := range files {
+		if _, err := os.Stat(f.Path); os.IsNotExist(err) {
+			_ = l.app.Store.DeleteLocalFile(f.ID)
+		}
+	}
+	return l.app.Store.LocalFiles()
+}
 
 func (l *LibraryService) FilesForTitle(titleID string) ([]models.LocalFile, error) {
 	return l.app.Store.LocalFilesForTitle(titleID)
@@ -371,11 +377,14 @@ func (d *DownloadService) ServiceName() string { return "Загрузки" }
 
 func (d *DownloadService) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
 	d.app.Downloads.Start(ctx)
+	d.app.startSubscriptions(ctx)
 	return nil
 }
 
 func (d *DownloadService) ServiceShutdown() error {
+	d.app.stopSubscriptions()
 	d.app.Downloads.Stop()
+	d.app.syncForeground()
 	return nil
 }
 
@@ -386,17 +395,44 @@ func (d *DownloadService) Probe(url string) (*models.ProbeResult, error) {
 }
 
 func (d *DownloadService) Add(req models.AddDownload) (*models.Job, error) {
-	return d.app.Downloads.Add(req)
+	if movingDir.Load() {
+		return nil, errors.New("идёт перенос папки загрузок, подождите")
+	}
+	job, err := d.app.Downloads.Add(req)
+	d.app.syncForeground()
+	return job, err
 }
 
 func (d *DownloadService) Jobs() ([]models.Job, error) { return d.app.Downloads.Jobs() }
 
-func (d *DownloadService) Pause(id string) error  { return d.app.Downloads.Pause(id) }
-func (d *DownloadService) Resume(id string) error { return d.app.Downloads.Resume(id) }
-func (d *DownloadService) Cancel(id string) error { return d.app.Downloads.Cancel(id) }
+func (d *DownloadService) Pause(id string) error {
+	err := d.app.Downloads.Pause(id)
+	d.app.syncForeground()
+	return err
+}
+
+func (d *DownloadService) Resume(id string) error {
+	err := d.app.Downloads.Resume(id)
+	d.app.syncForeground()
+	return err
+}
+
+func (d *DownloadService) Cancel(id string) error {
+	err := d.app.Downloads.Cancel(id)
+	d.app.syncForeground()
+	return err
+}
 
 func (d *DownloadService) Remove(id string, deleteFile bool) error {
-	return d.app.Downloads.Remove(id, deleteFile)
+	err := d.app.Downloads.Remove(id, deleteFile)
+	d.app.syncForeground()
+	return err
+}
+
+func (d *DownloadService) Clear() error {
+	err := d.app.Downloads.Clear()
+	d.app.syncForeground()
+	return err
 }
 
 func (d *DownloadService) Reveal(id string) error { return d.app.Downloads.Reveal(id) }
@@ -438,7 +474,11 @@ func (p *PlayerService) MediaURL(fileID int64) (string, error) {
 	if _, err := os.Stat(f.Path); err != nil {
 		return "", errors.New("файл недоступен на диске")
 	}
-	return fmt.Sprintf("/media/%d", fileID), nil
+	abs, err := filepath.Abs(f.Path)
+	if err != nil {
+		abs = f.Path
+	}
+	return mediaURL(fileID, abs), nil
 }
 
 func (p *PlayerService) PlayExternal(fileID int64) error {
@@ -464,19 +504,6 @@ func pickFolder(a *App, title string) (string, error) {
 		PromptForSingleSelection()
 }
 
-func openPath(target string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", target)
-	case "darwin":
-		cmd = exec.Command("open", target)
-	default:
-		cmd = exec.Command("xdg-open", target)
-	}
-	return cmd.Start()
-}
-
 func clamp(v, lo, hi int) int {
 	if v < lo {
 		return lo
@@ -485,4 +512,22 @@ func clamp(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+// defaultFFmpegPath returns the ffmpeg binary to use when the setting is
+// empty: the bundled one on Android, the PATH lookup on the desktop.
+func defaultFFmpegPath() string {
+	if p := media.DefaultFFmpeg(); p != "" {
+		return p
+	}
+	return "ffmpeg"
+}
+
+// defaultFFprobePath returns the ffprobe binary to use when the setting is
+// empty.
+func defaultFFprobePath() string {
+	if p := media.DefaultFFprobe(); p != "" {
+		return p
+	}
+	return "ffprobe"
 }

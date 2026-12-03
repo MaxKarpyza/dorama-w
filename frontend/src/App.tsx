@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import type { ComponentProps } from "react";
 import type {
   DownloadState,
   Job,
@@ -6,10 +7,10 @@ import type {
   Settings,
 } from "../bindings/doramaw/internal/models/models.js";
 import { Downloads, Settings as SettingsApi, errorText, on } from "./api";
-import { AppCtx } from "./context";
-import { Icon, Spinner, useToast } from "./components";
+import { AppCtx, type TitleDownloadInfo } from "./context";
+import { BrandGlyph, Icon, useToast } from "./components";
+import { useMediaQuery } from "./hooks";
 import { navigate, useRoute } from "./router";
-import HomePage from "./pages/Home";
 import CatalogPage from "./pages/Catalog";
 import SearchPage from "./pages/Search";
 import TitlePage from "./pages/Title";
@@ -18,6 +19,7 @@ import ListsPage from "./pages/Lists";
 import LibraryPage from "./pages/Library";
 import DownloadsPage from "./pages/Downloads";
 import SettingsPage from "./pages/Settings";
+import FolderPicker from "./dialogs/FolderPicker";
 
 function applyTheme(theme: string) {
   const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -25,14 +27,54 @@ function applyTheme(theme: string) {
   document.documentElement.dataset.theme = value;
 }
 
-const NAV = [
-  { path: "/home", label: "Главная", icon: "home" as const },
-  { path: "/catalog", label: "Каталог", icon: "compass" as const },
-  { path: "/search", label: "Поиск", icon: "search" as const },
-  { path: "/lists", label: "Мои списки", icon: "bookmark" as const },
-  { path: "/library", label: "Библиотека", icon: "library" as const },
-  { path: "/downloads", label: "Загрузки", icon: "download" as const },
-  { path: "/settings", label: "Настройки", icon: "settings" as const },
+interface NavItem {
+  path: string;
+  label: string;
+  /** Короткая подпись для нижней навигации на узком экране. */
+  short?: string;
+  icon: ComponentProps<typeof Icon>["name"];
+  hint: string;
+}
+
+const NAV: NavItem[] = [
+  {
+    path: "/catalog",
+    label: "Каталог",
+    icon: "compass",
+    hint: "Дорамы Азии: 11 стран, все жанры и теги (включая BL). Без региональных фильтров.",
+  },
+  {
+    path: "/search",
+    label: "Поиск",
+    icon: "search",
+    hint: "По русскому или оригинальному названию.",
+  },
+  {
+    path: "/lists",
+    label: "Мои списки",
+    // В нижней навигации подпись короче: шесть пунктов на узком экране.
+    short: "Списки",
+    icon: "bookmark",
+    hint: "Статусы, оценки и заметки хранятся локально.",
+  },
+  {
+    path: "/library",
+    label: "Библиотека",
+    icon: "library",
+    hint: "Карточки скачанных тайтлов и папок. Скачанные серии попадают сюда автоматически.",
+  },
+  {
+    path: "/downloads",
+    label: "Загрузки",
+    icon: "download",
+    hint: "Очередь загрузок и папка, в которую сохраняются файлы.",
+  },
+  {
+    path: "/settings",
+    label: "Настройки",
+    icon: "settings",
+    hint: "Каталог, загрузки, библиотека и плеер.",
+  },
 ];
 
 const ACTIVE = new Set(["queued", "probing", "downloading", "muxing"]);
@@ -40,12 +82,16 @@ const ACTIVE = new Set(["queued", "probing", "downloading", "muxing"]);
 export default function App() {
   const route = useRoute();
   const toast = useToast();
+  const narrow = useMediaQuery("(max-width: 900px)");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [provider, setProvider] = useState<ProviderInfo | null>(null);
   const [version, setVersion] = useState("");
   const [bump, setBump] = useState(0);
   const [activeJobs, setActiveJobs] = useState(0);
   const [failed, setFailed] = useState<string | null>(null);
+  const [titleDownloads, setTitleDownloads] = useState<
+    Record<string, TitleDownloadInfo>
+  >({});
 
   const refresh = useCallback(async () => {
     const [nextSettings, nextProvider] = await Promise.all([
@@ -71,20 +117,51 @@ export default function App() {
   }, [settings?.theme]);
 
   useEffect(() => {
-    const statuses = new Map<string, string>();
-    const recompute = () =>
-      setActiveJobs([...statuses.values()].filter((s) => ACTIVE.has(s)).length);
+    // По тайтлу считаем, сколько его серий сейчас стоит в очереди.
+    const jobs = new Map<string, { titleId: string; status: string }>();
+    const recompute = () => {
+      let active = 0;
+      const byTitle = new Map<string, { active: number }>();
+      for (const j of jobs.values()) {
+        if (!ACTIVE.has(j.status)) continue;
+        active += 1;
+        if (!j.titleId) continue;
+        const info = byTitle.get(j.titleId) ?? { active: 0 };
+        info.active += 1;
+        byTitle.set(j.titleId, info);
+      }
+      setActiveJobs(active);
+      setTitleDownloads(Object.fromEntries(byTitle));
+    };
     Downloads.Jobs()
-      .then((jobs) => {
-        (jobs ?? []).forEach((j: Job) => statuses.set(j.id, j.status));
+      .then((list) => {
+        (list ?? []).forEach((j: Job) =>
+          jobs.set(j.id, { titleId: j.titleId, status: j.status }),
+        );
         recompute();
       })
       .catch(() => {});
-    const off = on<DownloadState>("download:state", (state) => {
-      statuses.set(state.id, state.status);
-      recompute();
+    const offState = on<DownloadState>("download:state", (state) => {
+      const cur = jobs.get(state.id);
+      if (cur) {
+        cur.status = state.status;
+        jobs.set(state.id, cur);
+        recompute();
+        return;
+      }
+      // Новая задача: список подтягиваем, чтобы узнать её тайтл.
+      Downloads.Jobs()
+        .then((list) => {
+          (list ?? []).forEach((j: Job) =>
+            jobs.set(j.id, { titleId: j.titleId, status: j.status }),
+          );
+          recompute();
+        })
+        .catch(() => {});
     });
-    return off;
+    return () => {
+      offState();
+    };
   }, []);
 
   if (failed) {
@@ -107,24 +184,21 @@ export default function App() {
 
   if (!settings) {
     return (
-      <div className="center-loader" style={{ height: "100vh" }}>
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            gap: 14,
-          }}
-        >
-          <Spinner big />
-          <div className="subtle">Загрузка DoramaW…</div>
+      <div className="app-loader">
+        <div className="splash">
+          <BrandGlyph className="splash-glyph" />
+          <div className="splash-title">DoramaW</div>
+          <div className="splash-sub">каталог дорам</div>
+          <div className="splash-bar" />
         </div>
       </div>
     );
   }
 
   return (
-    <AppCtx.Provider value={{ settings, provider, version, bump, refresh }}>
+    <AppCtx.Provider
+      value={{ settings, provider, version, bump, refresh, titleDownloads }}
+    >
       <div className="shell">
         <aside className="sidebar">
           <div className="brand">
@@ -143,10 +217,13 @@ export default function App() {
                 <button
                   key={item.path}
                   className={`nav-item${active ? " active" : ""}`}
+                  title={item.hint}
                   onClick={() => navigate(item.path)}
                 >
                   <Icon name={item.icon} />
-                  <span>{item.label}</span>
+                  <span className="nav-label">
+                    {(narrow && item.short) || item.label}
+                  </span>
                   {item.path === "/downloads" && activeJobs > 0 ? (
                     <span className="nav-badge">{activeJobs}</span>
                   ) : null}
@@ -159,16 +236,14 @@ export default function App() {
               <span className="provider-dot" />
               {provider?.name ?? "—"}
             </span>
-            {provider?.hasToken ? null : (
-              <span>Демо-режим: добавьте токен TMDB</span>
-            )}
-            <span>v{version || "0.1.0"}</span>
+            <span>v{version || "0.2.0"}</span>
           </div>
         </aside>
         <main className="content">
           <Routes path={route.path} query={route.query} toast={toast} />
         </main>
       </div>
+      <FolderPicker />
     </AppCtx.Provider>
   );
 }
@@ -183,7 +258,12 @@ function Routes({
   toast: (text: string, kind?: "info" | "ok" | "error") => void;
 }) {
   const titleMatch = /^\/title\/(.+)$/.exec(path);
-  if (titleMatch) return <TitlePage id={decodeURIComponent(titleMatch[1])} />;
+  // key заставляет пересоздавать карточку при переходе на другой тайтл:
+  // так список серий и выбранный сезон не остаются от прошлой дорамы.
+  if (titleMatch)
+    return (
+      <TitlePage key={titleMatch[1]} id={decodeURIComponent(titleMatch[1])} />
+    );
   const personMatch = /^\/person\/(.+)$/.exec(path);
   if (personMatch)
     return <PersonPage id={decodeURIComponent(personMatch[1])} />;
@@ -201,6 +281,6 @@ function Routes({
     case "/settings":
       return <SettingsPage />;
     default:
-      return <HomePage />;
+      return <CatalogPage />;
   }
 }

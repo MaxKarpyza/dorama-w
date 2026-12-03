@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="gold" x1="0" y1="200" x2="0" y2="820" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#efc994"/>
+      <stop offset="1" stop-color="#cf9b60"/>
+    </linearGradient>
+  </defs>
+  <!-- Киноплёнка: внешний контур и перфорация одним путём (even-odd). -->
+  <path fill="url(#gold)" fill-rule="evenodd" d="M 186,200 H 302 A 34,34 0 0 1 336,234 V 786 A 34,34 0 0 1 302,820 H 186 A 34,34 0 0 1 152,786 V 234 A 34,34 0 0 1 186,200 Z M 220,268 H 264 A 24,24 0 0 1 288,292 V 340 A 24,24 0 0 1 264,364 H 220 A 24,24 0 0 1 196,340 V 292 A 24,24 0 0 1 220,268 Z M 220,424 H 264 A 24,24 0 0 1 288,448 V 496 A 24,24 0 0 1 264,520 H 220 A 24,24 0 0 1 196,496 V 448 A 24,24 0 0 1 220,424 Z M 220,580 H 264 A 24,24 0 0 1 288,604 V 652 A 24,24 0 0 1 264,676 H 220 A 24,24 0 0 1 196,652 V 604 A 24,24 0 0 1 220,580 Z M 196,820 V 760 A 24,24 0 0 1 220,736 H 264 A 24,24 0 0 1 288,760 V 820 Z"/>
+  <!-- Кнопка play: скругление углов даёт толстая обводка с round join. -->
+  <path d="M 432,356 L 740,510 L 432,664 Z" fill="url(#gold)" stroke="url(#gold)" stroke-width="48" stroke-linejoin="round"/>
+</svg>

@@ -9,12 +9,24 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // @ts-ignore: Unused imports
 import * as models$0 from "../models/models.js";
 
-export function ClearTMDBToken(): $CancellablePromise<models$0.Settings> {
-    return $Call.ByID(227150957);
+/**
+ * ClearCache drops cached catalog responses (not artwork).
+ */
+export function ClearCache(): $CancellablePromise<void> {
+    return $Call.ByID(3609486245);
 }
 
 export function Get(): $CancellablePromise<models$0.Settings> {
     return $Call.ByID(28412612);
+}
+
+/**
+ * ListFolders returns the subdirectories of a folder for the in-app folder
+ * browser (Android has no native directory dialog); an empty path lists
+ * the storage roots.
+ */
+export function ListFolders(path: string): $CancellablePromise<models$0.FolderListing> {
+    return $Call.ByID(276571221, path);
 }
 
 export function OpenDataDir(): $CancellablePromise<void> {
@@ -33,12 +45,18 @@ export function Save($in: models$0.Settings): $CancellablePromise<models$0.Setti
     return $Call.ByID(2533957045, $in);
 }
 
-export function SetTMDBToken(token: string): $CancellablePromise<models$0.Settings> {
-    return $Call.ByID(1184623898, token);
+/**
+ * SaveCatalogFilters persists catalog page filters without touching other settings.
+ */
+export function SaveCatalogFilters($in: models$0.CatalogFilters): $CancellablePromise<models$0.Settings> {
+    return $Call.ByID(3040159627, $in);
 }
 
-export function TestTMDB(): $CancellablePromise<string> {
-    return $Call.ByID(2389851177);
+/**
+ * TestProvider checks that the active catalog responds.
+ */
+export function TestProvider(): $CancellablePromise<string> {
+    return $Call.ByID(3244990569);
 }
 
 export function Version(): $CancellablePromise<string> {

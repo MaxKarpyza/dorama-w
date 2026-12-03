@@ -40,7 +40,7 @@ type probeFormat struct {
 
 // Probe reads container, duration and the first video/audio stream.
 func (t *Tools) Probe(ctx context.Context, path string) (Info, error) {
-	if t == nil || !lookup(t.FFprobe) {
+	if t == nil || !Exists(t.FFprobe) {
 		return Info{}, errNotFound("ffprobe")
 	}
 	name := filepath.Base(path)

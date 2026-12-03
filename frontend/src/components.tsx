@@ -3,6 +3,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from "react";
 import type {
@@ -11,6 +12,7 @@ import type {
   Title,
 } from "../bindings/doramaw/internal/models/models.js";
 import { imageUrl } from "./api";
+import { isAndroid } from "./platform";
 
 type IconName =
   | "home"
@@ -30,6 +32,7 @@ type IconName =
   | "star"
   | "chevronDown"
   | "chevronRight"
+  | "arrowUp"
   | "external"
   | "refresh"
   | "plus"
@@ -131,6 +134,12 @@ const ICONS: Record<IconName, React.ReactNode> = {
   ),
   chevronDown: <path d="m6 9.5 6 6 6-6" />,
   chevronRight: <path d="m9.5 6 6 6-6 6" />,
+  arrowUp: (
+    <>
+      <path d="M12 20V5" />
+      <path d="m5.5 11.5 6.5-6.5 6.5 6.5" />
+    </>
+  ),
   external: (
     <>
       <path d="M14 4h6v6" />
@@ -223,6 +232,32 @@ export function Spinner({ big = false }: { big?: boolean }) {
   );
 }
 
+/**
+ * Глиф бренда (киноплёнка + play) — тот же контур, что на иконке приложения.
+ * Пути заданы в сетке 1024×1024 из build/android/appicon-glyph.svg.
+ */
+export function BrandGlyph({ className }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 1024 1024"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <path
+        fillRule="evenodd"
+        d="M 186,200 H 302 A 34,34 0 0 1 336,234 V 786 A 34,34 0 0 1 302,820 H 186 A 34,34 0 0 1 152,786 V 234 A 34,34 0 0 1 186,200 Z M 220,268 H 264 A 24,24 0 0 1 288,292 V 340 A 24,24 0 0 1 264,364 H 220 A 24,24 0 0 1 196,340 V 292 A 24,24 0 0 1 220,268 Z M 220,424 H 264 A 24,24 0 0 1 288,448 V 496 A 24,24 0 0 1 264,520 H 220 A 24,24 0 0 1 196,496 V 448 A 24,24 0 0 1 220,424 Z M 220,580 H 264 A 24,24 0 0 1 288,604 V 652 A 24,24 0 0 1 264,676 H 220 A 24,24 0 0 1 196,652 V 604 A 24,24 0 0 1 220,580 Z M 196,820 V 760 A 24,24 0 0 1 220,736 H 264 A 24,24 0 0 1 288,760 V 820 Z"
+      />
+      <path
+        d="M 432,356 L 740,510 L 432,664 Z"
+        stroke="currentColor"
+        strokeWidth={48}
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 export function PageLoader() {
   return (
     <div className="center-loader">
@@ -291,12 +326,14 @@ export function Modal({
   children,
   wide,
   footer,
+  className,
 }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
   footer?: React.ReactNode;
+  className?: string;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -306,6 +343,23 @@ export function Modal({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // Кнопка «Назад» в Android закрывает верхний модал: добавляем запись в
+  // историю и снимаем её, если модал закрыли кнопкой. Хеш-роутер слушает
+  // только hashchange, поэтому навигация не затрагивается.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!isAndroid()) return;
+    history.pushState({ doramawDialog: true }, "");
+    const onPop = () => closeRef.current();
+    window.addEventListener("popstate", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      // Запись наша только если после модала не было перехода по маршруту.
+      if (history.state?.doramawDialog) history.back();
+    };
+  }, []);
+
   return (
     <div
       className="overlay"
@@ -314,7 +368,7 @@ export function Modal({
       }}
     >
       <div
-        className={`modal${wide ? " wide" : ""}`}
+        className={`modal${wide ? " wide" : ""}${className ? " " + className : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -367,9 +421,12 @@ export function Poster({
 }) {
   const poster = imageUrl(title.posterPath, "w342");
   const meta: string[] = [];
-  if (title.firstAirDate) meta.push(title.firstAirDate.slice(0, 4));
+  const year =
+    title.firstAirDate?.slice(0, 4) || (title.year ? String(title.year) : "");
+  if (year) meta.push(year);
   if (title.seasons > 0)
     meta.push(title.seasons === 1 ? "1 сезон" : `${title.seasons} сез.`);
+  else if (title.kind === "movie") meta.push("Фильм");
   else if (title.episodes > 0) meta.push(`${title.episodes} сер.`);
   return (
     <button className="poster" onClick={onClick} title={title.name}>
@@ -480,5 +537,129 @@ export function SkeletonGrid({ count = 12 }: { count?: number }) {
         </div>
       ))}
     </div>
+  );
+}
+
+/* ---------- lightbox ---------- */
+
+// Просмотр картинки в полном размере. Закрывается крестиком, кликом по
+// самой картинке или Escape.
+export function Lightbox({
+  src,
+  preview,
+  alt,
+  onClose,
+}: {
+  src: string;
+  /** Маленькая версия того же изображения: показывается сразу, пока грузится полная. */
+  preview?: string;
+  alt?: string;
+  onClose: () => void;
+}) {
+  const [loaded, setLoaded] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [onClose]);
+
+  const layered = !!preview && preview !== src;
+
+  const body = layered ? (
+    <div className="lightbox-stage" onClick={onClose}>
+      <img
+        className="lightbox-img lightbox-preview"
+        src={preview}
+        alt={alt ?? ""}
+      />
+      <img
+        className={`lightbox-img lightbox-full${loaded ? " loaded" : ""}`}
+        src={src}
+        alt={alt ?? ""}
+        onLoad={() => setLoaded(true)}
+      />
+    </div>
+  ) : (
+    <img className="lightbox-img" src={src} alt={alt ?? ""} onClick={onClose} />
+  );
+
+  return (
+    <div className="lightbox" onClick={onClose}>
+      {body}
+      <button
+        type="button"
+        className="lightbox-close"
+        onClick={onClose}
+        aria-label="Закрыть"
+        title="Закрыть"
+      >
+        <Icon name="close" size={16} />
+      </button>
+    </div>
+  );
+}
+
+/* ---------- scroll to top ---------- */
+
+// Кнопка «наверх» для длинных списков. Показывается, когда список прокручен
+// больше чем на pages экранов, и висит по центру списка у нижнего края.
+export function ScrollToTop({
+  pages = 2,
+  target,
+}: {
+  pages?: number;
+  target?: () => HTMLElement | null;
+}) {
+  const [visible, setVisible] = useState(false);
+  const [center, setCenter] = useState<number | null>(null);
+
+  useEffect(() => {
+    const pick = () =>
+      target?.() ?? document.querySelector<HTMLElement>(".content");
+    const el = pick();
+    if (!el) return;
+
+    const isFar = () => el.scrollTop > el.clientHeight * pages;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      setCenter(rect.left + rect.width / 2);
+      setVisible(isFar());
+    };
+
+    measure();
+    const onScroll = () => setVisible(isFar());
+    el.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", measure);
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", measure);
+    };
+  }, [pages, target]);
+
+  if (!visible) return null;
+
+  return (
+    <button
+      type="button"
+      className="scroll-top"
+      style={center === null ? undefined : { left: center }}
+      aria-label="Наверх"
+      title="Наверх"
+      onClick={() => {
+        const el =
+          target?.() ?? document.querySelector<HTMLElement>(".content");
+        if (!el) {
+          window.scrollTo({ top: 0, behavior: "smooth" });
+          return;
+        }
+        el.scrollTo({ top: 0, behavior: "smooth" });
+      }}
+    >
+      <Icon name="arrowUp" size={16} />
+    </button>
   );
 }

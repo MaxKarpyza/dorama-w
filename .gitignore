@@ -9,3 +9,14 @@ research/
 data/
 *.exe
 *.syso
+
+# Android
+build/android/app/build/
+build/android/build/
+build/android/.gradle/
+build/android/local.properties
+build/android/gen/
+build/android/overlay.json
+build/android/app/src/main/jniLibs/
+build/android/ffmpeg/
+bin/*.apk

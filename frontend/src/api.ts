@@ -1,12 +1,13 @@
 import { Events } from "@wailsio/runtime";
 import * as Catalog from "../bindings/doramaw/internal/app/catalogservice.js";
 import * as Downloads from "../bindings/doramaw/internal/app/downloadservice.js";
+import * as Episodes from "../bindings/doramaw/internal/app/episodeservice.js";
 import * as Library from "../bindings/doramaw/internal/app/libraryservice.js";
 import * as Player from "../bindings/doramaw/internal/app/playerservice.js";
 import * as Settings from "../bindings/doramaw/internal/app/settingsservice.js";
 import * as Events_ from "../bindings/events/index.js";
 
-export { Catalog, Downloads, Library, Player, Settings, Events_ };
+export { Catalog, Downloads, Episodes, Library, Player, Settings, Events_ };
 export type * as Models from "../bindings/doramaw/internal/models/models.js";
 
 const callPrefixes = ["Binding call failed: ", "failed to call binding: "];
@@ -31,8 +32,6 @@ export function imageUrl(
   size = "w342",
 ): string {
   if (!path) return "";
-  if (path.startsWith("demo:"))
-    return `/img/${size}/${encodeURIComponent(path)}`;
   if (path.startsWith("http")) return path;
   return `/img/${size}${path.startsWith("/") ? "" : "/"}${path}`;
 }
@@ -117,9 +116,3 @@ export const COUNTRIES: { code: string; name: string }[] = [
   { code: "TR", name: "Турция" },
 ];
 
-export const SORTS: { value: string; label: string }[] = [
-  { value: "popularity.desc", label: "По популярности" },
-  { value: "first_air_date.desc", label: "Новые" },
-  { value: "vote_average.desc", label: "По рейтингу" },
-  { value: "vote_count.desc", label: "По числу оценок" },
-];

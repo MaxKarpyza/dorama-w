@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"os"
+	"time"
 
 	"doramaw/internal/models"
 )
@@ -15,7 +16,8 @@ func scanFile(row rowScanner) (models.LocalFile, int64, error) {
 	var f models.LocalFile
 	var mtime int64
 	err := row.Scan(&f.ID, &f.Path, &f.TitleID, &f.Season, &f.Episode, &f.Size, &mtime,
-		&f.DurationMs, &f.Width, &f.Height, &f.VCodec, &f.ACodec, &f.Container, &f.CreatedAt, &f.TitleName)
+		&f.DurationMs, &f.Width, &f.Height, &f.VCodec, &f.ACodec, &f.Container, &f.CreatedAt,
+		&f.TitleName, &f.PosterPath)
 	return f, mtime, err
 }
 
@@ -55,7 +57,7 @@ func (s *Store) UpsertLocalFile(f models.LocalFile) (int64, error) {
 func (s *Store) LocalFiles() ([]models.LocalFile, error) {
 	rows, err := s.db.Query(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
 		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
+		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
 		ORDER BY f.created_at DESC, f.id DESC`)
 	if err != nil {
 		return nil, err
@@ -92,7 +94,7 @@ func itoa64(v int64) string {
 func (s *Store) LocalFile(id int64) (*models.LocalFile, error) {
 	row := s.db.QueryRow(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
 		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.id=?`, id)
+		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.id=?`, id)
 	f, _, err := scanFile(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -106,7 +108,7 @@ func (s *Store) LocalFile(id int64) (*models.LocalFile, error) {
 func (s *Store) LocalFileByPath(path string) (*models.LocalFile, error) {
 	row := s.db.QueryRow(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
 		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.path=?`, path)
+		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.path=?`, path)
 	f, _, err := scanFile(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -120,7 +122,7 @@ func (s *Store) LocalFileByPath(path string) (*models.LocalFile, error) {
 func (s *Store) LocalFilesForTitle(titleID string) ([]models.LocalFile, error) {
 	rows, err := s.db.Query(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
 		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
+		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
 		WHERE f.title_id=? ORDER BY f.season, f.episode`, titleID)
 	if err != nil {
 		return nil, err
@@ -198,4 +200,18 @@ func (s *Store) SetFolders(paths []string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+// SetLocalFilePath rewrites the path of a local file row after the file has
+// been moved on disk. mtime keeps the Unix timestamp of the file on disk.
+func (s *Store) SetLocalFilePath(oldPath, newPath string) error {
+	var mtime int64
+	if info, err := os.Stat(newPath); err == nil {
+		mtime = info.ModTime().Unix()
+	} else {
+		mtime = time.Now().Unix()
+	}
+	_, err := s.db.Exec(`UPDATE local_files SET path=?, mtime=? WHERE path=?`,
+		newPath, mtime, oldPath)
+	return err
 }

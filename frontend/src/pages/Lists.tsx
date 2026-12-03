@@ -64,12 +64,7 @@ export default function ListsPage() {
   return (
     <div className="page">
       <div className="page-head">
-        <div>
-          <h1 className="page-title">Мои списки</h1>
-          <p className="page-sub">
-            Статусы, оценки и заметки хранятся локально.
-          </p>
-        </div>
+        <h1 className="page-title">Мои списки</h1>
         <div className="subtle">{(data ?? []).length} тайтлов</div>
       </div>
 

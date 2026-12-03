@@ -1,11 +1,21 @@
 package com.wails.app;
 
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Environment;
+import android.provider.Settings;
 import android.util.Log;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
+import androidx.core.content.FileProvider;
 import com.wails.app.BuildConfig;
+
+import java.io.File;
 
 /**
  * WailsJSBridge provides the JavaScript interface that allows the web frontend
@@ -22,10 +32,12 @@ public class WailsJSBridge {
 
     private final WailsBridge bridge;
     private final WebView webView;
+    private final MainActivity activity;
 
-    public WailsJSBridge(WailsBridge bridge, WebView webView) {
+    public WailsJSBridge(WailsBridge bridge, WebView webView, MainActivity activity) {
         this.bridge = bridge;
         this.webView = webView;
+        this.activity = activity;
     }
 
     /**
@@ -113,6 +125,91 @@ public class WailsJSBridge {
     @JavascriptInterface
     public boolean isDebug() {
         return BuildConfig.DEBUG;
+    }
+
+    /**
+     * Есть ли у приложения доступ ко всем файлам (Android 11+).
+     * Called from JavaScript: wails.hasAllFilesAccess()
+     *
+     * @return true, если доступ разрешён (или ОС older Android 11, где он не нужен)
+     */
+    @JavascriptInterface
+    public boolean hasAllFilesAccess() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
+    }
+
+    /**
+     * Открыть системный экран «Доступ ко всем файлам».
+     * Called from JavaScript: wails.requestAllFilesAccess()
+     *
+     * @return true, если экран настроек удалось открыть
+     */
+    @JavascriptInterface
+    public boolean requestAllFilesAccess() {
+        if (hasAllFilesAccess()) return true;
+        if (activity == null) return false;
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + activity.getPackageName()));
+            return startOnUiThread(() -> activity.startActivity(intent));
+        } catch (Exception e) {
+            Log.e(TAG, "requestAllFilesAccess: " + e);
+            return false;
+        }
+    }
+
+    /**
+     * Открыть видеофайл во внешнем приложении (плеер файлов).
+     * Called from JavaScript: wails.openVideoExternal(path)
+     *
+     * @return true, если выбор приложения удалось показать
+     */
+    @JavascriptInterface
+    public boolean openVideoExternal(final String path) {
+        if (path == null || path.isEmpty() || activity == null) return false;
+        try {
+            File file = new File(path);
+            if (!file.isFile()) {
+                Log.w(TAG, "openVideoExternal: нет файла " + path);
+                return false;
+            }
+            Uri uri = FileProvider.getUriForFile(activity,
+                    activity.getPackageName() + ".fileprovider", file);
+            Intent view = new Intent(Intent.ACTION_VIEW);
+            view.setDataAndType(uri, MainActivity.videoMimeForName(file.getName()));
+            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            Intent chooser = Intent.createChooser(view, null);
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            return startOnUiThread(() -> activity.startActivity(chooser));
+        } catch (Exception e) {
+            Log.e(TAG, "openVideoExternal: " + e);
+            return false;
+        }
+    }
+
+    /**
+     * Выполняет действие на UI-потоке и ждёт результата: JS-мост зовётся из
+     * фонового потока WebView, а startActivity должен идти с главного.
+     */
+    private boolean startOnUiThread(final Runnable action) {
+        final boolean[] ok = {false};
+        final CountDownLatch done = new CountDownLatch(1);
+        activity.runOnUiThread(() -> {
+            try {
+                action.run();
+                ok[0] = true;
+            } catch (Exception e) {
+                Log.e(TAG, "startOnUiThread: " + e);
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return ok[0];
     }
 
     /**

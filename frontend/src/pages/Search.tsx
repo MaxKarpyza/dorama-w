@@ -61,7 +61,6 @@ export default function SearchPage({ initialQuery }: { initialQuery: string }) {
       <div className="page-head">
         <div>
           <h1 className="page-title">Поиск</h1>
-          <p className="page-sub">По русскому или оригинальному названию.</p>
         </div>
       </div>
 

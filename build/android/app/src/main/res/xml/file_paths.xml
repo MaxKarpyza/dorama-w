@@ -3,4 +3,10 @@
     <!-- Camera captures are written here and shared with the camera app via the
          FileProvider. -->
     <cache-path name="captures" path="captures/" />
+    <!-- Public storage: the downloads folder and the media library. -->
+    <external-path name="external" path="." />
+    <!-- App-specific external files (Android/data/ru.doramaw.app/files). -->
+    <external-files-path name="external_files" path="." />
+    <!-- Private app data (getFilesDir) — the data dir on Android. -->
+    <files-path name="files" path="." />
 </paths>

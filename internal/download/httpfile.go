@@ -17,22 +17,40 @@ import (
 // runFile downloads a plain media file with byte-range resume.
 func (m *Manager) runFile(ctx context.Context, job *models.Job, c *counters, workDir string) (*produced, error) {
 	dst := filepath.Join(workDir, "video.part")
-	doer := m.doer()
 	srcURL := job.URL
 	if job.Variant.URL != "" {
 		srcURL = job.Variant.URL
 	}
-	var offset int64
-	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
-		offset = info.Size()
-		c.bytesDone.Store(offset)
+	if err := m.fetchToFile(ctx, job, c, dst, srcURL); err != nil {
+		return nil, err
 	}
-	err := withRetry(ctx, 3, func() error {
+	ext := strings.ToLower(path.Ext(srcURL))
+	progressive := ext == ".mp4" || ext == ".m4v"
+	if c.bytesTotal.Load() == 0 {
+		if info, err := os.Stat(dst); err == nil {
+			c.bytesTotal.Store(info.Size())
+		}
+	}
+	return &produced{VideoPath: dst, Progressive: progressive}, nil
+}
+
+// fetchToFile downloads srcURL into dst with byte-range resume. It applies the
+// job headers and proxy, honours the speed limit and reports the progress
+// through the counters.
+func (m *Manager) fetchToFile(ctx context.Context, job *models.Job, c *counters, dst, srcURL string) error {
+	doer := m.doerFor(job.Headers, job.Proxy)
+	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
+		c.bytesDone.Store(info.Size())
+	}
+	return withRetry(ctx, 3, func() error {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srcURL, nil)
 		if err != nil {
 			return err
 		}
 		req.Header.Set("User-Agent", userAgent)
+		for k, v := range job.Headers {
+			req.Header.Set(k, v)
+		}
 		current := c.bytesDone.Load()
 		if current > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", current))
@@ -58,7 +76,6 @@ func (m *Manager) runFile(ctx context.Context, job *models.Job, c *counters, wor
 			// The server ignored Range: restart from scratch.
 			flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 			c.bytesDone.Store(0)
-			offset = 0
 		}
 		if total := parseTotalSize(resp.Header.Get("Content-Range")); total > 0 {
 			c.bytesTotal.Store(total)
@@ -70,23 +87,8 @@ func (m *Manager) runFile(ctx context.Context, job *models.Job, c *counters, wor
 			return err
 		}
 		defer f.Close()
-		if err := copyWithProgress(ctx, f, doer.throttled(resp.Body, ctx), &c.bytesDone); err != nil {
-			return err
-		}
-		offset = c.bytesDone.Load()
-		return nil
+		return copyWithProgress(ctx, f, doer.throttled(resp.Body, ctx), &c.bytesDone)
 	})
-	if err != nil {
-		return nil, err
-	}
-	ext := strings.ToLower(path.Ext(srcURL))
-	progressive := ext == ".mp4" || ext == ".m4v"
-	if c.bytesTotal.Load() == 0 {
-		if info, err := os.Stat(dst); err == nil {
-			c.bytesTotal.Store(info.Size())
-		}
-	}
-	return &produced{VideoPath: dst, Progressive: progressive}, nil
 }
 
 func parseTotalSize(contentRange string) int64 {

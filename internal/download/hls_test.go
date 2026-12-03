@@ -207,7 +207,7 @@ func TestParseISODuration(t *testing.T) {
 
 func TestJobBaseName(t *testing.T) {
 	job := &models.Job{TitleName: "Лунный чай", Season: 2, Episode: 7}
-	if got := jobBaseName(job); got != "Лунный чай S02E07" {
+	if got := jobBaseName(job); got != "Лунный чай - S02 - Серия 07" {
 		t.Fatalf("got %q", got)
 	}
 	job = &models.Job{Label: "movie", URL: "https://x/y/film.m3u8"}

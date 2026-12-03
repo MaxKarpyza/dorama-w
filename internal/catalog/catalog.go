@@ -12,11 +12,15 @@ import (
 	"sync"
 	"time"
 
-	"doramaw/internal/catalog/demo"
-	"doramaw/internal/catalog/tmdb"
+	"doramaw/internal/adrama"
 	"doramaw/internal/models"
 	"doramaw/internal/store"
 )
+
+// CacheSchema marks the format of the cached metadata. It changes whenever
+// the parsing of server responses changes: the cached payloads of the old
+// schema are dropped instead of being served until they expire.
+const CacheSchema = "5"
 
 // Provider is the metadata source. Providers return raw provider ids in Title.ID;
 // the service normalises them to "<provider>:<id>".
@@ -27,6 +31,8 @@ type Provider interface {
 	Search(ctx context.Context, query string, page int) (models.Page, error)
 	Discover(ctx context.Context, q models.DiscoverQuery) (models.Page, error)
 	Title(ctx context.Context, providerID string) (*models.TitleDetails, error)
+	Tracks(ctx context.Context, providerID string) ([]models.Translation, error)
+	Seasons(ctx context.Context, providerID string) ([]models.SeasonSummary, error)
 	Season(ctx context.Context, providerID string, season int) (*models.Season, error)
 	Person(ctx context.Context, providerID string) (*models.Person, error)
 	Genres(ctx context.Context) ([]models.Genre, error)
@@ -37,17 +43,30 @@ type Service struct {
 	getSettings func() models.Settings
 	httpClient  *http.Client
 	images      *Images
+	client      *adrama.Client
 
 	mu       sync.RWMutex
 	provider Provider
-	token    string
+
+	// memo keeps volatile answers (episodes, tracks) in memory for a short
+	// while: they must be polled to see new episodes and new dubs, but bursts
+	// of identical requests should not hammer the API.
+	memoMu sync.Mutex
+	memo   map[string]memoEntry
 }
 
-func NewService(st *store.Store, getSettings func() models.Settings, hc *http.Client, imagesDir string) *Service {
+type memoEntry struct {
+	at   time.Time
+	body json.RawMessage
+}
+
+func NewService(st *store.Store, getSettings func() models.Settings, hc *http.Client, dataDir, imagesDir string) *Service {
 	s := &Service{
 		store:       st,
 		getSettings: getSettings,
 		httpClient:  hc,
+		client:      adrama.NewClient(hc, dataDir),
+		memo:        map[string]memoEntry{},
 	}
 	s.images = NewImages(imagesDir, func() int { return getSettings().ImageCacheMB }, hc)
 	_ = s.Reload()
@@ -56,21 +75,22 @@ func NewService(st *store.Store, getSettings func() models.Settings, hc *http.Cl
 
 func (s *Service) Images() *Images { return s.images }
 
-// ClearCache drops cached API responses (not artwork).
-func (s *Service) ClearCache() { s.store.CachePurge("") }
+// Client exposes the underlying ADrama API client.
+func (s *Service) Client() *adrama.Client { return s.client }
 
-// Reload rebuilds the active provider from the stored token.
+// ClearCache drops cached API responses (not artwork).
+func (s *Service) ClearCache() {
+	s.store.CachePurge("")
+	s.memoMu.Lock()
+	s.memo = map[string]memoEntry{}
+	s.memoMu.Unlock()
+}
+
+// Reload rebuilds the active provider.
 func (s *Service) Reload() error {
-	token := strings.TrimSpace(s.store.GetToken())
-	var p Provider
-	if token == "" {
-		p = demo.New()
-	} else {
-		p = tmdb.New(token, s.getSettings, s.httpClient)
-	}
+	p := adrama.NewProvider(s.client)
 	s.mu.Lock()
 	s.provider = p
-	s.token = token
 	s.mu.Unlock()
 	return nil
 }
@@ -83,15 +103,8 @@ func (s *Service) active() Provider {
 
 func (s *Service) Info() models.ProviderInfo {
 	p := s.active()
-	s.mu.RLock()
-	hasToken := s.token != ""
-	s.mu.RUnlock()
-	info := models.ProviderInfo{ID: p.ID(), Name: p.Name(), HasToken: hasToken}
-	if p.ID() == "demo" {
-		info.Notice = "Демо-каталог. Добавьте токен TMDB в настройках, чтобы видеть реальные дорамы."
-	} else {
-		info.Notice = "This product uses the TMDB API but is not endorsed or certified by TMDB."
-	}
+	info := models.ProviderInfo{ID: p.ID(), Name: p.Name()}
+	info.Notice = "Каталог ADrama: метаданные, серии и источники видео приходят с сервера приложения."
 	return info
 }
 
@@ -117,6 +130,32 @@ func cached[T any](st *store.Store, key string, ttl time.Duration, fn func() (T,
 	}
 	if body, err := json.Marshal(v); err == nil {
 		_ = st.CachePut(key, body, ttl)
+	}
+	return v, nil
+}
+
+// memoCached is cached() for the volatile parts of a title. The answer stays
+// in memory for ttl only, so the next call goes to the API and picks up new
+// episodes, dubs and subtitles.
+func memoCached[T any](s *Service, key string, ttl time.Duration, fn func() (T, error)) (T, error) {
+	s.memoMu.Lock()
+	e, ok := s.memo[key]
+	s.memoMu.Unlock()
+	if ok && time.Since(e.at) < ttl {
+		var v T
+		if err := json.Unmarshal(e.body, &v); err == nil {
+			return v, nil
+		}
+	}
+	v, err := fn()
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	if body, err := json.Marshal(v); err == nil {
+		s.memoMu.Lock()
+		s.memo[key] = memoEntry{at: time.Now(), body: body}
+		s.memoMu.Unlock()
 	}
 	return v, nil
 }
@@ -213,14 +252,28 @@ func (s *Service) Discover(ctx context.Context, q models.DiscoverQuery) (models.
 	return result, nil
 }
 
+// Title returns the data of the title page. The stable part (description,
+// cast, images, ratings) comes from the long-lived cache, while the volatile
+// part — dubs, subtitles and the season list — is refreshed from the API on
+// every call, so new tracks and new episodes show up right away.
 func (s *Service) Title(ctx context.Context, id string) (*models.TitleDetails, error) {
+	return s.title(ctx, id, true)
+}
+
+// TitleCached returns the cached snapshot of a title without refreshing the
+// volatile parts. It is used where only the kind or the name is needed.
+func (s *Service) TitleCached(ctx context.Context, id string) (*models.TitleDetails, error) {
+	return s.title(ctx, id, false)
+}
+
+func (s *Service) title(ctx context.Context, id string, fresh bool) (*models.TitleDetails, error) {
 	provider, raw := splitID(id)
 	p := s.active()
 	if provider == "" {
 		provider = p.ID()
 	}
 	if provider != p.ID() {
-		// A title from a previously active provider (e.g. demo) can still be
+		// A title from a previously active provider can still be
 		// shown from the local snapshot, but no live refresh is possible.
 		t, err := s.store.GetTitle(id)
 		if err != nil {
@@ -258,19 +311,33 @@ func (s *Service) Title(ctx context.Context, id string) (*models.TitleDetails, e
 	if details.WatchProviders == nil {
 		details.WatchProviders = []models.WatchProvider{}
 	}
+	if fresh {
+		// Озвучки и субтитры: список пополняется на стороне сайта.
+		if tr, err := memoCached(s, cacheKey(p.ID(), "tracks", raw), 30*time.Second,
+			func() ([]models.Translation, error) { return p.Tracks(ctx, raw) }); err == nil {
+			details.Translations = tr
+		}
+		// Список сезонов с числом серий: меняется с выходом новых серий.
+		if sl, err := memoCached(s, cacheKey(p.ID(), "seasons", raw), 30*time.Second,
+			func() ([]models.SeasonSummary, error) { return p.Seasons(ctx, raw) }); err == nil && len(sl) > 0 {
+			details.SeasonList = sl
+		}
+	}
 	s.upsertTitles(details.Title)
 	s.upsertTitles(details.Similar...)
 	s.upsertTitles(details.Recommendations...)
 	return details, nil
 }
 
+// Season returns the episodes of a season. The list grows with every new
+// episode, so it is fetched live instead of the long-lived cache.
 func (s *Service) Season(ctx context.Context, id string, season int) (*models.Season, error) {
 	provider, raw := splitID(id)
 	p := s.active()
 	if provider != "" && provider != p.ID() {
 		return nil, errors.New("сезон недоступен для неактивного каталога")
 	}
-	result, err := cached(s.store, cacheKey(p.ID(), "season", raw, season, s.getSettings().Language), 12*time.Hour,
+	result, err := memoCached(s, cacheKey(p.ID(), "season", raw, season), 30*time.Second,
 		func() (*models.Season, error) { return p.Season(ctx, raw, season) })
 	if err != nil {
 		return nil, err
@@ -303,6 +370,70 @@ func (s *Service) Person(ctx context.Context, id string) (*models.Person, error)
 
 func (s *Service) Genres(ctx context.Context) ([]models.Genre, error) {
 	p := s.active()
-	return cached(s.store, cacheKey(p.ID(), "genres", s.getSettings().Language), 7*24*time.Hour,
+	return cached(s.store, cacheKey(p.ID(), "genres", s.getSettings().Language), 30*24*time.Hour,
 		func() ([]models.Genre, error) { return p.Genres(ctx) })
+}
+
+// Countries returns the country filter list of the active catalog.
+func (s *Service) Countries(ctx context.Context) ([]models.Genre, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []models.Genre{}, nil
+	}
+	return cached(s.store, cacheKey("adrama", "countries"), 30*24*time.Hour,
+		func() ([]models.Genre, error) { return lp.Countries(ctx) })
+}
+
+// Tags returns tags of one group.
+func (s *Service) Tags(ctx context.Context, group string) ([]models.Tag, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []models.Tag{}, nil
+	}
+	return cached(s.store, cacheKey("adrama", "tags", group), 30*24*time.Hour,
+		func() ([]models.Tag, error) { return lp.Tags(ctx, group) })
+}
+
+// Sorts returns the sort options the active catalog accepts.
+func (s *Service) Sorts(ctx context.Context) ([]models.SortOption, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []models.SortOption{}, nil
+	}
+	return cached(s.store, cacheKey("adrama", "sorts"), 30*24*time.Hour,
+		func() ([]models.SortOption, error) { return lp.Sorts(ctx) })
+}
+
+// Years returns available release years of the active catalog.
+func (s *Service) Years(ctx context.Context) ([]int, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []int{}, nil
+	}
+	return cached(s.store, cacheKey("adrama", "years"), 30*24*time.Hour,
+		func() ([]int, error) { return lp.YearRange(ctx) })
+}
+
+// EpisodeTranslations returns dub/subtitles with downloadable sources for an
+// episode provider id. The list of tracks changes when a new dub is added, so
+// it is fetched live and only kept in memory for a minute.
+func (s *Service) EpisodeTranslations(ctx context.Context, episodeID int) ([]models.Translation, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []models.Translation{}, nil
+	}
+	return memoCached(s, cacheKey("adrama", "eptrans", episodeID), time.Minute,
+		func() ([]models.Translation, error) { return lp.EpisodeTranslations(ctx, episodeID) })
+}
+
+// ReleaseSources returns release-level translations with usable sources —
+// movies keep their video links in release translations instead of episodes.
+func (s *Service) ReleaseSources(ctx context.Context, providerID string) ([]models.Translation, error) {
+	lp, ok := s.active().(*adrama.Provider)
+	if !ok {
+		return []models.Translation{}, nil
+	}
+	_, raw := splitID(providerID)
+	return memoCached(s, cacheKey("adrama", "relsrc", providerID), time.Minute,
+		func() ([]models.Translation, error) { return lp.ReleaseSources(ctx, raw) })
 }

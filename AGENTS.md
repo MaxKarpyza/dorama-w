@@ -7,8 +7,7 @@ Windows x64, данные в `%APPDATA%\DoramaW` (портативно — `<exe
 
 ## Границы
 
-- Каталог: TMDB (открытый API, токен вводит пользователь) и встроенный демо-каталог.
-- Загрузки: только прямые ссылки (HLS, DASH, файл). Парсеры сайтов, обход защиты, DRM и прокси-обходы не добавляем.
+- Каталог — публичный API ADrama (метаданные, серии, источники видео), без токена пользователя.
 - Никакого регионального скрытия контента; единственный фильтр — пользовательский «скрывать 18+».
 
 ## Сборка и запуск
@@ -28,7 +27,7 @@ go test ./internal/...
 - `main.go` — сборка приложения, окно, события.
 - `internal/app` — Wails-сервисы, asset handler, склейка зависимостей.
 - `internal/store` — SQLite (modernc, без cgo), миграции по `PRAGMA user_version`.
-- `internal/catalog` — интерфейс провайдера, кэш, картинки; `catalog/tmdb`, `catalog/demo`.
+- `internal/catalog` — интерфейс провайдера, кэш, картинки; `internal/adrama` — клиент и провайдер ADrama, `internal/resolve` — интерпретатор /video/pipeline.
 - `internal/download` — очередь, движки http/hls/dash/ffmpeg, ремукс.
 - `internal/library`, `internal/media` — сканер и ffprobe/ffmpeg.
 - `frontend/src` — React-интерфейс; `frontend/bindings` генерируется.
@@ -39,8 +38,9 @@ go test ./internal/...
 - Никаких новых зависимостей без необходимости; cgo запрещён.
 - `log.Fatal` только в `main`; логи — `internal/logfile`.
 - Долгие задачи не привязываются к контексту вызова из фронтенда: вызов возвращает id, прогресс идёт событиями.
-- События: `download:progress`, `download:state`, `scan:progress`, `scan:done`, `library:changed`.
+- События: `download:progress`, `download:state`, `scan:progress`, `scan:done`, `library:changed`, `subscription:queued`.
 - Версия: `main.go` (`var version`), `build/config.yml`, `build/windows/info.json`, `frontend/package.json` + запись в `doc/changelog.md`.
+- После каждой решённой задачи версия поднимается на 1 пункт (patch: 0.2.10 → 0.2.11) и приложение обязательно собирается (`task build` → `bin/doramaw.exe`). Задача не считается выполненной без сборки; версия и запись в `doc/changelog.md` обновляются в той же правке.
 - После правок: `go test ./internal/...`, `pnpm build`, `wails3 build`.
 
 ## Проверка UI
@@ -50,4 +50,5 @@ go test ./internal/...
 ## Проверки (уточнение)
 - `go build ./...` падает на `build/ios` (служебный пакет без main). Используйте `go build . ./internal/...` и `go vet . ./internal/...`.
 - E2E-тест загрузок требует ffmpeg/ffprobe в PATH (иначе skip): `go test ./internal/download -run TestDownloadHLSPlainAndAES -v`.
+- Live-тесты каталога (нужен сеть): `ADRAMA_LIVE=1 go test ./internal/adrama ./internal/resolve`.
 - MCP для UI: `go build -tags mcp -o bin/doramaw-mcp.exe .`, запуск с `WAILS_MCP_PORT=9099`, инструменты `js_eval`, `dom_query`, `call_bound_method`, `screenshot_dom`.

@@ -1,23 +1,33 @@
 package models
 
-// Settings are user preferences. The TMDB token is handled separately and never
-// returned to the frontend in clear text.
+// Settings are user preferences.
 type Settings struct {
-	TmdbTokenSet    bool     `json:"tmdbTokenSet"`
-	TmdbTokenMasked string   `json:"tmdbTokenMasked"`
-	Language        string   `json:"language"`
-	IncludeAdult    bool     `json:"includeAdult"`
-	Theme           string   `json:"theme"`
-	DownloadDir     string   `json:"downloadDir"`
-	MaxJobs         int      `json:"maxJobs"`
-	SegmentsPerJob  int      `json:"segmentsPerJob"`
-	SpeedLimitKBps  int      `json:"speedLimitKBps"`
-	MaxHeight       int      `json:"maxHeight"`
-	FFmpegPath      string   `json:"ffmpegPath"`
-	FFprobePath     string   `json:"ffprobePath"`
-	LibraryFolders  []string `json:"libraryFolders"`
-	ImageCacheMB    int      `json:"imageCacheMB"`
-	AutoResume      bool     `json:"autoResume"`
+	Language       string          `json:"language"`
+	IncludeAdult   bool            `json:"includeAdult"`
+	Theme          string          `json:"theme"`
+	DownloadDir    string          `json:"downloadDir"`
+	MaxJobs        int             `json:"maxJobs"`
+	SegmentsPerJob int             `json:"segmentsPerJob"`
+	SpeedLimitKBps int             `json:"speedLimitKBps"`
+	MaxHeight      int             `json:"maxHeight"`
+	FFmpegPath     string          `json:"ffmpegPath"`
+	FFprobePath    string          `json:"ffprobePath"`
+	LibraryFolders []string        `json:"libraryFolders"`
+	ImageCacheMB   int             `json:"imageCacheMB"`
+	AutoResume     bool            `json:"autoResume"`
+	CatalogFilters *CatalogFilters `json:"catalogFilters,omitempty"`
+}
+
+// CatalogFilters — сохранённые фильтры страницы каталога.
+type CatalogFilters struct {
+	Countries      []string `json:"countries"`
+	Genre          int      `json:"genre"`
+	YearFrom       string   `json:"yearFrom"`
+	YearTo         string   `json:"yearTo"`
+	Sort           string   `json:"sort"`
+	BlOnly         bool     `json:"blOnly"`
+	HideNoEpisodes bool     `json:"hideNoEpisodes"`
+	Kind           string   `json:"kind"` // "" | movie | series
 }
 
 func DefaultSettings() Settings {
@@ -25,6 +35,7 @@ func DefaultSettings() Settings {
 		Language:       "ru-RU",
 		IncludeAdult:   true,
 		Theme:          "dark",
+		DownloadDir:    DefaultDownloadDir(),
 		MaxJobs:        2,
 		SegmentsPerJob: 6,
 		MaxHeight:      1080,
@@ -39,6 +50,13 @@ func DefaultSettings() Settings {
 type Genre struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"`
+}
+
+// SortOption is a catalog sort the provider accepts in DiscoverQuery.Sort.
+type SortOption struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Default bool   `json:"default"`
 }
 
 type Title struct {
@@ -59,6 +77,8 @@ type Title struct {
 	VoteCount    int      `json:"voteCount"`
 	Seasons      int      `json:"seasons"`
 	Episodes     int      `json:"episodes"`
+	Year         int      `json:"year"`
+	Kind         string   `json:"kind"` // movie | series | miniseries
 }
 
 type Page struct {
@@ -82,10 +102,9 @@ type Home struct {
 }
 
 type ProviderInfo struct {
-	ID       string `json:"id"`   // tmdb | demo
-	Name     string `json:"name"` // human readable
-	HasToken bool   `json:"hasToken"`
-	Notice   string `json:"notice"`
+	ID     string `json:"id"`   // provider id, e.g. adrama
+	Name   string `json:"name"` // human readable
+	Notice string `json:"notice"`
 }
 
 type SeasonSummary struct {
@@ -98,13 +117,15 @@ type SeasonSummary struct {
 }
 
 type Episode struct {
-	Season    int    `json:"season"`
-	Number    int    `json:"number"`
-	Name      string `json:"name"`
-	Overview  string `json:"overview"`
-	AirDate   string `json:"airDate"`
-	Runtime   int    `json:"runtime"`
-	StillPath string `json:"stillPath"`
+	ID        string   `json:"id"`
+	Season    int      `json:"season"`
+	Number    int      `json:"number"`
+	Name      string   `json:"name"`
+	Overview  string   `json:"overview"`
+	AirDate   string   `json:"airDate"`
+	Runtime   int      `json:"runtime"`
+	StillPath string   `json:"stillPath"`
+	Types     []string `json:"types"` // voice | subtitles | auto_subtitles
 }
 
 type Season struct {
@@ -145,6 +166,63 @@ type TitleDetails struct {
 	WatchProviders  []WatchProvider   `json:"watchProviders"`
 	TrailerURL      string            `json:"trailerUrl"`
 	ContentRating   string            `json:"contentRating"`
+	Translations    []Translation     `json:"translations"`
+	// Schedule — даты выхода серий (график для онгоингов).
+	Schedule []EpisodeAir `json:"schedule"`
+	// PosterLarge — постер в полном разрешении: в списках приходит уменьшенный.
+	PosterLarge string `json:"posterLarge"`
+}
+
+// EpisodeAir — запланированная дата выхода одной серии.
+type EpisodeAir struct {
+	Season  int    `json:"season"`
+	Episode int    `json:"episode"`
+	Date    string `json:"date"` // YYYY-MM-DD
+}
+
+// Translation is a dub/subtrack of a release. Its Sources are the video
+// locations that can be resolved into a stream.
+type Translation struct {
+	ID      int                 `json:"id"`
+	Title   string              `json:"title"`
+	Type    string              `json:"type"` // voice | subtitles | auto_subtitles
+	Sources []TranslationSource `json:"sources"`
+}
+
+type TranslationSource struct {
+	SourceID     int    `json:"sourceId"`
+	SourceName   string `json:"sourceName"`
+	URL          string `json:"url"`
+	LinkID       int    `json:"linkId"`
+	EpisodeID    int    `json:"episodeId"`
+	Downloadable bool   `json:"downloadable"`
+	Priority     int    `json:"priority"`
+}
+
+// TranslationStat is one voice/subtitle track with season-wide coverage.
+type TranslationStat struct {
+	ID       int                 `json:"id"`
+	Title    string              `json:"title"`
+	Type     string              `json:"type"` // voice | subtitles | auto_subtitles | original
+	Episodes int                 `json:"episodes"`
+	Total    int                 `json:"total"`
+	Numbers  []int               `json:"numbers"`
+	Sources  []TranslationSource `json:"sources"`
+}
+
+// TypeStat reports how many episodes have tracks of one kind.
+type TypeStat struct {
+	Type     string `json:"type"`
+	Episodes int    `json:"episodes"`
+}
+
+// SeasonOverview describes which voices, subtitles and original audio a season
+// has and how many episodes each track covers.
+type SeasonOverview struct {
+	Season       int               `json:"season"`
+	Episodes     int               `json:"episodes"`
+	Types        []TypeStat        `json:"types"`
+	Translations []TranslationStat `json:"translations"`
 }
 
 type Person struct {
@@ -158,15 +236,23 @@ type Person struct {
 	KnownFor     []Title `json:"knownFor"`
 }
 
+type Tag struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Group string `json:"group"`
+}
+
 type DiscoverQuery struct {
 	Countries    []string `json:"countries"`
 	Genres       []int    `json:"genres"`
+	Tags         []int    `json:"tags"`
 	YearFrom     int      `json:"yearFrom"`
 	YearTo       int      `json:"yearTo"`
 	Sort         string   `json:"sort"`
 	Page         int      `json:"page"`
 	Query        string   `json:"query"`
 	IncludeAdult bool     `json:"includeAdult"`
+	Kind         string   `json:"kind"` // "" | movie | series | miniseries
 }
 
 // Library
@@ -221,6 +307,7 @@ type LocalFile struct {
 	Path       string `json:"path"`
 	TitleID    string `json:"titleId"`
 	TitleName  string `json:"titleName"`
+	PosterPath string `json:"posterPath"`
 	Season     int    `json:"season"`
 	Episode    int    `json:"episode"`
 	Size       int64  `json:"size"`
@@ -252,6 +339,20 @@ type LibraryChanged struct {
 	TitleID string `json:"titleId"`
 }
 
+// FolderEntry is a directory row of the in-app folder browser.
+type FolderEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// FolderListing lists the subdirectories of a folder; an empty path lists
+// the storage roots (Parent is empty for roots).
+type FolderListing struct {
+	Path   string        `json:"path"`
+	Parent string        `json:"parent"`
+	Dirs   []FolderEntry `json:"dirs"`
+}
+
 // Downloads
 
 type Variant struct {
@@ -277,37 +378,54 @@ type ProbeResult struct {
 }
 
 type AddDownload struct {
-	URL      string  `json:"url"`
-	Kind     string  `json:"kind"`
-	Variant  Variant `json:"variant"`
-	TitleID  string  `json:"titleId"`
-	Season   int     `json:"season"`
-	Episode  int     `json:"episode"`
-	Label    string  `json:"label"`
-	SourceID int64   `json:"sourceId"`
+	URL         string            `json:"url"`
+	Headers     map[string]string `json:"headers"`
+	Kind        string            `json:"kind"`
+	Variant     Variant           `json:"variant"`
+	TitleID     string            `json:"titleId"`
+	Season      int               `json:"season"`
+	Episode     int               `json:"episode"`
+	Label       string            `json:"label"`
+	Translation string            `json:"translation"`
+	Conflict    string            `json:"conflict"` // "", "overwrite", "number", "translation"
+	SourceID    int64             `json:"sourceId"`
+	Proxy       string            `json:"-"`
 }
 
 type Job struct {
-	ID            string  `json:"id"`
-	TitleID       string  `json:"titleId"`
-	TitleName     string  `json:"titleName"`
-	Season        int     `json:"season"`
-	Episode       int     `json:"episode"`
-	Label         string  `json:"label"`
-	URL           string  `json:"url"`
-	Kind          string  `json:"kind"`
-	VariantID     string  `json:"variantId"`
-	Variant       Variant `json:"variant"`
-	Status        string  `json:"status"`
-	Error         string  `json:"error"`
-	BytesDone     int64   `json:"bytesDone"`
-	BytesTotal    int64   `json:"bytesTotal"`
-	SpeedBps      int64   `json:"speedBps"`
-	SegmentsDone  int     `json:"segmentsDone"`
-	SegmentsTotal int     `json:"segmentsTotal"`
-	OutputPath    string  `json:"outputPath"`
-	CreatedAt     string  `json:"createdAt"`
-	UpdatedAt     string  `json:"updatedAt"`
+	ID            string            `json:"id"`
+	TitleID       string            `json:"titleId"`
+	TitleName     string            `json:"titleName"`
+	EpisodeID     int               `json:"episodeId"`
+	Season        int               `json:"season"`
+	Episode       int               `json:"episode"`
+	Label         string            `json:"label"`
+	Translation   string            `json:"translation"`
+	Conflict      string            `json:"conflict"` // "", "overwrite", "number", "translation"
+	URL           string            `json:"url"`
+	Headers       map[string]string `json:"headers"`
+	Proxy         string            `json:"-"`
+	Kind          string            `json:"kind"`
+	VariantID     string            `json:"variantId"`
+	Variant       Variant           `json:"variant"`
+	Status        string            `json:"status"`
+	Error         string            `json:"error"`
+	BytesDone     int64             `json:"bytesDone"`
+	BytesTotal    int64             `json:"bytesTotal"`
+	SpeedBps      int64             `json:"speedBps"`
+	SegmentsDone  int               `json:"segmentsDone"`
+	SegmentsTotal int               `json:"segmentsTotal"`
+	OutputPath    string            `json:"outputPath"`
+	CreatedAt     string            `json:"createdAt"`
+	UpdatedAt     string            `json:"updatedAt"`
+}
+
+// ExistingFile reports a download target file that is already on disk.
+type ExistingFile struct {
+	TitleID string `json:"titleId"`
+	Season  int    `json:"season"`
+	Episode int    `json:"episode"`
+	Path    string `json:"path"`
 }
 
 type DownloadProgress struct {
@@ -338,3 +456,11 @@ const (
 	StatusFailed      = "failed"
 	StatusCancelled   = "cancelled"
 )
+
+// DirMoveProgress reports progress of moving downloads to a new folder.
+type DirMoveProgress struct {
+	Phase string `json:"phase"` // preparing | moving | done | error
+	Done  int    `json:"done"`
+	Total int    `json:"total"`
+	Error string `json:"error,omitempty"`
+}

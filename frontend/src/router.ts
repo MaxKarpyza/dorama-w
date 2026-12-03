@@ -11,9 +11,9 @@ export interface Route {
 }
 
 function readRoute(): Route {
-  const raw = window.location.hash.replace(/^#/, "") || "/home";
+  const raw = window.location.hash.replace(/^#/, "") || "/catalog";
   const [path, qs] = raw.split("?");
-  return { path: path || "/home", query: new URLSearchParams(qs ?? "") };
+  return { path: path || "/catalog", query: new URLSearchParams(qs ?? "") };
 }
 
 export function useRoute(): Route {

@@ -17,8 +17,30 @@ export function Cancel(id: string): $CancellablePromise<void> {
     return $Call.ByID(1362408319, id);
 }
 
+export function Clear(): $CancellablePromise<void> {
+    return $Call.ByID(3780077590);
+}
+
+/**
+ * DeleteOldFolder removes the folder left behind after a completed move.
+ * It only deletes folders containing no files at all, so tracked or
+ * untracked data is never removed silently.
+ */
+export function DeleteOldFolder(path: string): $CancellablePromise<string> {
+    return $Call.ByID(1681913223, path);
+}
+
 export function Jobs(): $CancellablePromise<models$0.Job[] | null> {
     return $Call.ByID(3355232769);
+}
+
+/**
+ * MoveDownloadDir switches the download folder and moves every downloaded
+ * file to it. Validation errors are returned immediately; the move itself
+ * runs in the background and reports progress via the download:move event.
+ */
+export function MoveDownloadDir(newDir: string): $CancellablePromise<string> {
+    return $Call.ByID(3277771431, newDir);
 }
 
 export function OpenDownloadsFolder(): $CancellablePromise<void> {

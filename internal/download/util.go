@@ -91,6 +91,7 @@ func withRetry(ctx context.Context, attempts int, fn func() error) error {
 type httpDoer struct {
 	client  *http.Client
 	limiter *rate.Limiter
+	headers map[string]string
 }
 
 func (h *httpDoer) get(ctx context.Context, url string, headers map[string]string) (*http.Response, error) {
@@ -99,6 +100,9 @@ func (h *httpDoer) get(ctx context.Context, url string, headers map[string]strin
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
+	for k, v := range h.headers {
+		req.Header.Set(k, v)
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}

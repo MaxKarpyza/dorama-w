@@ -17,7 +17,7 @@ const (
 // Thumbnail grabs a single 400px-wide frame into dst. Files shorter than
 // thumbSeek seconds are retried from the first frame.
 func (t *Tools) Thumbnail(ctx context.Context, src, dst string) error {
-	if t == nil || !lookup(t.FFmpeg) {
+	if t == nil || !Exists(t.FFmpeg) {
 		return errNotFound("ffmpeg")
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

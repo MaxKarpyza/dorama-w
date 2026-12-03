@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
+  EpisodeAir,
   LocalFile,
   Season,
 } from "../../bindings/doramaw/internal/models/models.js";
@@ -17,6 +18,7 @@ import {
   Empty,
   ErrorBox,
   Icon,
+  Lightbox,
   PageLoader,
   Poster,
   Stars,
@@ -25,9 +27,8 @@ import {
 } from "../components";
 import { useAsync } from "../hooks";
 import { navigate } from "../router";
-import DownloadDialog from "../dialogs/DownloadDialog";
 import PlayerModal from "../dialogs/PlayerModal";
-import SourceDialog from "../dialogs/SourceDialog";
+import SeriesDownloadDialog from "../dialogs/SeriesDownloadDialog";
 
 const PROVIDER_KIND: Record<string, string> = {
   flatrate: "Подписка",
@@ -37,9 +38,46 @@ const PROVIDER_KIND: Record<string, string> = {
   buy: "Покупка",
 };
 
+const TRACK_LABELS: Record<string, string> = {
+  original: "Оригинал",
+  voice: "Озвучка",
+  subtitles: "Субтитры",
+  auto_subtitles: "Авто-субтитры",
+};
+const TRACK_ORDER = ["original", "voice", "subtitles", "auto_subtitles"];
+
+const STATUS_RU: Record<string, string> = {
+  upcoming: "анонс",
+  ongoing: "онгоинг",
+  finished: "завершён",
+  cancelled: "отменён",
+};
+
+function trackKind(title: string, type: string): string {
+  const low = (title || "").trim().toLowerCase();
+  if (type === "voice" && (low === "оригинал" || low === "original")) {
+    return "original";
+  }
+  return type;
+}
+
+function seasonTrackText(season: Season): string {
+  const counts: Record<string, number> = {};
+  for (const ep of season.episodes ?? []) {
+    for (const type of ep.types ?? []) {
+      counts[type] = (counts[type] ?? 0) + 1;
+    }
+  }
+  return ["voice", "subtitles", "auto_subtitles"]
+    .filter((type) => counts[type])
+    .map((type) => `${TRACK_LABELS[type]}: ${counts[type]}`)
+    .join(" · ");
+}
+
 export default function TitlePage({ id }: { id: string }) {
   const toast = useToast();
-  const { bump, provider } = useApp();
+  const { bump, provider, titleDownloads } = useApp();
+  const dlInfo = titleDownloads[id];
   const details = useAsync(() => Catalog.Title(id), [id, bump]);
   const entry = useAsync(() => Library.Entry(id), [id, bump]);
   const progress = useAsync(() => Library.Progress(id), [id, bump]);
@@ -59,15 +97,32 @@ export default function TitlePage({ id }: { id: string }) {
     season: number;
     episode: number;
   } | null>(null);
-  const [sourceTarget, setSourceTarget] = useState<{
-    season: number;
-    episode: number;
-  } | null>(null);
+  const [seriesSeason, setSeriesSeason] = useState<number | null>(null);
   const [playerFile, setPlayerFile] = useState<LocalFile | null>(null);
+  const [posterOpen, setPosterOpen] = useState(false);
   const [note, setNote] = useState("");
   const [noteDirty, setNoteDirty] = useState(false);
 
   const d = details.data;
+  const trackTypeCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const t of d?.translations ?? []) {
+      const kind = trackKind(t.title, t.type);
+      counts[kind] = (counts[kind] ?? 0) + 1;
+    }
+    return counts;
+  }, [d]);
+  const episodesBadge = useMemo(() => {
+    const total = d?.episodes ?? 0;
+    if (total <= 0) return "";
+    const today = new Date().toISOString().slice(0, 10);
+    const aired = (d?.schedule ?? []).filter(
+      (e) => e.date && e.date < today,
+    ).length;
+    if (aired > 0 && aired < total) return `вышло ${aired} из ${total}`;
+    if (aired > 0) return `${total} сер. · все вышли`;
+    return total === 1 ? "1 серия" : `${total} серий`;
+  }, [d]);
   const watched = useMemo(
     () => new Set(watchedList.data ?? []),
     [watchedList.data],
@@ -80,6 +135,27 @@ export default function TitlePage({ id }: { id: string }) {
     return map;
   }, [files.data]);
 
+  const seriesEpisodes = useMemo(() => {
+    if (seriesSeason === null) return [];
+    return (seasons[seriesSeason]?.episodes ?? []).map((ep) => ({
+      number: ep.number,
+      name: ep.name,
+    }));
+  }, [seasons, seriesSeason]);
+
+  const downloadEpisodes = useMemo(() => {
+    if (!downloadTarget) return [];
+    return [
+      {
+        number: downloadTarget.episode,
+        name:
+          seasons[downloadTarget.season]?.episodes?.find(
+            (e) => e.number === downloadTarget.episode,
+          )?.name ?? `Серия ${downloadTarget.episode}`,
+      },
+    ];
+  }, [downloadTarget, seasons]);
+
   useEffect(() => {
     if (!noteDirty && entry.data) setNote(entry.data.note ?? "");
   }, [entry.data, noteDirty]);
@@ -91,21 +167,32 @@ export default function TitlePage({ id }: { id: string }) {
     if (preferred && openSeason === null) setOpenSeason(preferred.season);
   }, [d]);
 
+  // Подпись живых данных: меняется, когда вышла новая серия или добавилась
+  // новая озвучка/субтитры. По ней перезапрашиваем список серий сезона.
+  const liveSig = useMemo(() => {
+    const list = (d?.seasonList ?? [])
+      .map((s) => `${s.season}:${s.episodeCount}`)
+      .join(",");
+    const tracks = (d?.translations ?? []).map((t) => t.id).join(",");
+    return `${list}|${tracks}`;
+  }, [d]);
+
+  const seasonReq = useRef("");
   useEffect(() => {
-    if (
-      openSeason === null ||
-      seasons[openSeason] ||
-      seasonLoading === openSeason
-    )
-      return;
+    if (openSeason === null || !d) return;
+    const key = `${id}:${openSeason}:${liveSig}`;
+    if (seasonReq.current === key) return;
+    seasonReq.current = key;
     setSeasonLoading(openSeason);
     Catalog.Season(id, openSeason)
       .then((season) => {
         if (season) setSeasons((prev) => ({ ...prev, [openSeason]: season }));
       })
       .catch((err) => toast(errorText(err), "error"))
-      .finally(() => setSeasonLoading(null));
-  }, [openSeason, id, seasons, seasonLoading, toast]);
+      .finally(() => {
+        if (seasonReq.current === key) setSeasonLoading(null);
+      });
+  }, [openSeason, id, liveSig, d, toast]);
 
   if (details.loading)
     return (
@@ -126,16 +213,21 @@ export default function TitlePage({ id }: { id: string }) {
       </div>
     );
 
-  const rawId = id.includes(":") ? id.split(":").slice(1).join(":") : id;
-  const tmdbUrl =
-    provider?.id === "tmdb" ? `https://www.themoviedb.org/tv/${rawId}` : "";
+  const siteUrl = provider?.id === "adrama" ? "https://adrama.tv/" : "";
+  const seasonList = [...(d.seasonList ?? [])].sort(
+    (a, b) => a.season - b.season,
+  );
+  // Счётчики берём из живого списка сезонов: он обновляется при каждом
+  // заходе в карточку, а метаданные остаются из кэша.
   const totalEpisodes =
+    seasonList.reduce((acc, s) => acc + (s.episodeCount || 0), 0) ||
     d.episodes ||
-    d.seasonList?.reduce((acc, s) => acc + s.episodeCount, 0) ||
     0;
-  const watchedCount = progress.data?.watchedEpisodes ?? 0;
-  const percent =
-    totalEpisodes > 0 ? Math.round((watchedCount / totalEpisodes) * 100) : 0;
+  // Кольцо на кнопке показывает, сколько серий тайтла уже поставлено в очередь.
+  const queueTotal =
+    totalEpisodes > 0 ? totalEpisodes : Math.max(dlInfo?.active ?? 0, 1);
+  const queueRatio =
+    dlInfo && dlInfo.active > 0 ? Math.min(1, dlInfo.active / queueTotal) : 0;
 
   const changeStatus = async (status: string) => {
     try {
@@ -168,13 +260,19 @@ export default function TitlePage({ id }: { id: string }) {
 
   const openPlayer = (file: LocalFile) => setPlayerFile(file);
 
-  const seasonList = [...(d.seasonList ?? [])].sort(
-    (a, b) => a.season - b.season,
-  );
-
   return (
-    <div>
+    <div className="page">
       <div className="detail-hero">
+        <button
+          className="btn ghost small hero-back"
+          title="Вернуться в каталог"
+          onClick={() => navigate("/catalog")}
+        >
+          <span style={{ display: "inline-flex", transform: "scaleX(-1)" }}>
+            <Icon name="chevronRight" size={14} />
+          </span>{" "}
+          Каталог
+        </button>
         <div className="hero-bg">
           {d.backdropPath || d.posterPath ? (
             <img
@@ -185,37 +283,30 @@ export default function TitlePage({ id }: { id: string }) {
         </div>
         <div className="detail-body">
           {d.posterPath ? (
-            <div className="detail-poster">
+            <button
+              type="button"
+              className="detail-poster"
+              title="Открыть постер"
+              onClick={() => setPosterOpen(true)}
+            >
               <img src={imageUrl(d.posterPath, "w500")} alt="" />
-            </div>
+            </button>
           ) : null}
           <div className="detail-info">
             <div className="hero-eyebrow">
               {d.countries?.length ? d.countries.join(" · ") : "Дорама"}
-              {d.status ? ` · ${d.status}` : ""}
+              {d.status ? ` · ${STATUS_RU[d.status] || d.status}` : ""}
             </div>
             <h1 className="detail-title">{d.name}</h1>
             {d.originalName && d.originalName !== d.name ? (
               <div className="detail-original">{d.originalName}</div>
             ) : null}
-            <div className="detail-meta">
-              {d.firstAirDate ? (
-                <span className="badge">{d.firstAirDate.slice(0, 4)}</span>
-              ) : null}
-              {d.voteAverage > 0 ? (
-                <span className="badge rating">
-                  ★ {d.voteAverage.toFixed(1)}{" "}
-                  <span className="subtle">({d.voteCount})</span>
-                </span>
-              ) : null}
-              {d.adult ? <span className="badge adult">18+</span> : null}
-              {isBL(d.genres) ? <span className="badge bl">BL</span> : null}
-              {(d.genres ?? []).slice(0, 4).map((g) => (
-                <span key={g.id} className="badge">
-                  {g.name}
-                </span>
-              ))}
-            </div>
+            {d.adult || isBL(d.genres) ? (
+              <div className="detail-meta">
+                {d.adult ? <span className="badge adult">18+</span> : null}
+                {isBL(d.genres) ? <span className="badge bl">BL</span> : null}
+              </div>
+            ) : null}
             {d.tagline ? (
               <div className="subtle" style={{ fontStyle: "italic" }}>
                 {d.tagline}
@@ -237,14 +328,55 @@ export default function TitlePage({ id }: { id: string }) {
                 >
                   <Icon name="play" size={15} /> Смотреть
                 </button>
-              ) : (
-                <button
-                  className="btn primary"
-                  onClick={() => setDownloadTarget({ season: 1, episode: 1 })}
-                >
-                  <Icon name="download" size={15} /> Скачать серию
-                </button>
-              )}
+              ) : null}
+              <button
+                className={`btn${fileMap.size > 0 ? "" : " primary"}`}
+                title={
+                  dlInfo && dlInfo.active > 0
+                    ? `В очереди: ${dlInfo.active}${
+                        totalEpisodes > 0 ? ` из ${totalEpisodes}` : ""
+                      } серий`
+                    : undefined
+                }
+                onClick={() => setSeriesSeason(openSeason ?? 1)}
+              >
+                {dlInfo && dlInfo.active > 0 ? (
+                  <span className="btn-ring">
+                    <svg
+                      viewBox="0 0 24 24"
+                      width={21}
+                      height={21}
+                      aria-hidden="true"
+                    >
+                      <circle
+                        className="btn-ring-track"
+                        cx="12"
+                        cy="12"
+                        r="9"
+                        fill="none"
+                        strokeWidth="3.5"
+                        style={{ opacity: 0.5 }}
+                      />
+                      <circle
+                        className="btn-ring-fill"
+                        cx="12"
+                        cy="12"
+                        r="9"
+                        fill="none"
+                        strokeWidth="3.5"
+                        strokeLinecap="round"
+                        strokeDasharray={2 * Math.PI * 9}
+                        strokeDashoffset={2 * Math.PI * 9 * (1 - queueRatio)}
+                        transform="rotate(-90 12 12)"
+                      />
+                    </svg>
+                  </span>
+                ) : (
+                  <>
+                    <Icon name="download" size={15} /> Скачать серии
+                  </>
+                )}
+              </button>
               <button
                 className={`btn${entry.data?.favorite ? " danger" : ""}`}
                 onClick={async () => {
@@ -272,39 +404,12 @@ export default function TitlePage({ id }: { id: string }) {
         </div>
       </div>
 
-      <div className="page" style={{ paddingTop: 0 }}>
-        <div className="stat-row">
-          <div className="stat">
-            <b>{d.seasons || seasonList.length}</b>
-            <span>сезонов</span>
-          </div>
-          <div className="stat">
-            <b>{totalEpisodes}</b>
-            <span>серий</span>
-          </div>
-          <div className="stat">
-            <b>{watchedCount}</b>
-            <span>просмотрено</span>
-          </div>
-          <div className="stat">
-            <b>{percent}%</b>
-            <span>прогресс</span>
-          </div>
-        </div>
-        {totalEpisodes > 0 ? (
-          <div className="bar" style={{ maxWidth: 420 }}>
-            <span style={{ width: `${percent}%` }} />
-          </div>
-        ) : null}
-
+      <div className="detail-content">
         <div className="detail-columns" style={{ marginTop: 26 }}>
           <div>
             <div className="section">
               <div className="section-head">
                 <h2 className="section-title">Сезоны и серии</h2>
-                <span className="section-sub">
-                  Отмечайте просмотренное и скачивайте серии
-                </span>
               </div>
               {seasonList.length === 0 ? <Empty title="Нет серий" /> : null}
               {seasonList.map((summary) => {
@@ -332,6 +437,21 @@ export default function TitlePage({ id }: { id: string }) {
                           : ""}
                       </span>
                     </button>
+                    {expanded ? (
+                      <div className="season-tools">
+                        <button
+                          className="btn ghost small"
+                          onClick={() => setSeriesSeason(summary.season)}
+                        >
+                          <Icon name="download" size={14} /> Выбрать серии
+                        </button>
+                        {season ? (
+                          <span className="season-availability">
+                            {seasonTrackText(season)}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
                     {expanded ? (
                       <div className="season-body">
                         {seasonLoading === summary.season && !season ? (
@@ -398,18 +518,6 @@ export default function TitlePage({ id }: { id: string }) {
                                 >
                                   <Icon name="download" size={14} />
                                 </button>
-                                <button
-                                  className="btn icon ghost small"
-                                  title="Источники"
-                                  onClick={() =>
-                                    setSourceTarget({
-                                      season: ep.season,
-                                      episode: ep.number,
-                                    })
-                                  }
-                                >
-                                  <Icon name="link" size={14} />
-                                </button>
                               </div>
                             </div>
                           );
@@ -428,6 +536,9 @@ export default function TitlePage({ id }: { id: string }) {
                 </div>
                 <div className="grid">
                   {[...(d.similar ?? []), ...(d.recommendations ?? [])]
+                    // карточки без id открывать нельзя — сервер отвечает
+                    // ошибкой «release_id должно быть ≥ 1»
+                    .filter((t) => t.id && t.id !== "0")
                     .filter(
                       (t, i, arr) => arr.findIndex((x) => x.id === t.id) === i,
                     )
@@ -457,7 +568,7 @@ export default function TitlePage({ id }: { id: string }) {
                       className="person"
                       onClick={() =>
                         navigate(
-                          `/person/${encodeURIComponent("tmdb:" + person.id)}`,
+                          `/person/${encodeURIComponent("adrama:" + person.id)}`,
                         )
                       }
                     >
@@ -480,67 +591,35 @@ export default function TitlePage({ id }: { id: string }) {
           </div>
 
           <aside className="aside-panel">
-            <div className="panel">
-              <div className="panel-title" style={{ fontSize: 16 }}>
-                Мой список
-              </div>
-              <div className="field" style={{ marginBottom: 12 }}>
-                <span>Статус</span>
-                <select
-                  className="select"
-                  value={entry.data?.status ?? ""}
-                  onChange={(e) => changeStatus(e.target.value)}
-                >
-                  <option value="">Не в списке</option>
-                  {Object.entries(STATUS_LABELS).map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field" style={{ marginBottom: 12 }}>
-                <span>Оценка</span>
-                <Stars
-                  value={entry.data?.rating ?? 0}
-                  onSet={async (v) => {
-                    try {
-                      await Library.SetRating(id, v);
-                      entry.reload();
-                    } catch (err) {
-                      toast(errorText(err), "error");
-                    }
-                  }}
-                />
-              </div>
-              <div className="field">
-                <span>Заметка</span>
-                <textarea
-                  className="textarea"
-                  style={{ minHeight: 70 }}
-                  value={note}
-                  onChange={(e) => {
-                    setNote(e.target.value);
-                    setNoteDirty(true);
-                  }}
-                  onBlur={async () => {
-                    if (!noteDirty) return;
-                    try {
-                      await Library.SetNote(id, note);
-                      setNoteDirty(false);
-                      entry.reload();
-                    } catch (err) {
-                      toast(errorText(err), "error");
-                    }
-                  }}
-                />
-              </div>
-            </div>
+            {(d.schedule ?? []).length > 0 &&
+            (d.status === "ongoing" || d.status === "upcoming") ? (
+              <SchedulePanel schedule={d.schedule ?? []} />
+            ) : null}
 
             <div className="panel">
               <div className="panel-title" style={{ fontSize: 16 }}>
                 Детали
               </div>
+              {(d.genres ?? []).length > 0 ? (
+                <div className="kv">
+                  <span>Жанры</span>
+                  <span>{(d.genres ?? []).map((g) => g.name).join(", ")}</span>
+                </div>
+              ) : null}
+              {TRACK_ORDER.filter((type) => trackTypeCounts[type]).map(
+                (type) => (
+                  <div className="kv" key={type}>
+                    <span>{TRACK_LABELS[type]}</span>
+                    <span>{trackTypeCounts[type]}</span>
+                  </div>
+                ),
+              )}
+              {episodesBadge ? (
+                <div className="kv">
+                  <span>Серий</span>
+                  <span>{episodesBadge}</span>
+                </div>
+              ) : null}
               <div className="kv">
                 <span>Оригинал</span>
                 <span>{d.originalName || "—"}</span>
@@ -554,8 +633,18 @@ export default function TitlePage({ id }: { id: string }) {
                 <span>{formatDate(d.lastAirDate) || "—"}</span>
               </div>
               <div className="kv">
+                <span>Год</span>
+                <span>
+                  {d.firstAirDate ? d.firstAirDate.slice(0, 4) : d.year || "—"}
+                </span>
+              </div>
+              <div className="kv">
+                <span>Длительность серии</span>
+                <span>{d.runtime > 0 ? `~${d.runtime} мин` : "—"}</span>
+              </div>
+              <div className="kv">
                 <span>Статус</span>
-                <span>{d.status || "—"}</span>
+                <span>{d.status ? STATUS_RU[d.status] || d.status : "—"}</span>
               </div>
               <div className="kv">
                 <span>Страны</span>
@@ -568,7 +657,11 @@ export default function TitlePage({ id }: { id: string }) {
               <div className="kv">
                 <span>Рейтинг</span>
                 <span>
-                  {d.voteAverage > 0 ? `${d.voteAverage.toFixed(1)} / 10` : "—"}
+                  {d.voteAverage > 0
+                    ? `${d.voteAverage.toFixed(1)} / 10${
+                        d.voteCount > 0 ? ` (${d.voteCount})` : ""
+                      }`
+                    : "—"}
                 </span>
               </div>
               {d.contentRating ? (
@@ -595,15 +688,15 @@ export default function TitlePage({ id }: { id: string }) {
                   </span>
                 </div>
               ) : null}
-              {tmdbUrl ? (
+              {siteUrl ? (
                 <div className="kv">
-                  <span>TMDB</span>
+                  <span>ADrama</span>
                   <span>
                     <a
                       href="#"
                       onClick={(e) => {
                         e.preventDefault();
-                        Player.OpenURL(tmdbUrl).catch(() => {});
+                        Player.OpenURL(siteUrl).catch(() => {});
                       }}
                     >
                       Открыть
@@ -667,46 +760,142 @@ export default function TitlePage({ id }: { id: string }) {
 
             <div className="panel">
               <div className="panel-title" style={{ fontSize: 16 }}>
-                Источники
+                Мой список
               </div>
-              <div className="subtle" style={{ marginBottom: 10 }}>
-                Ссылки на серии сохраняются отдельно для каждой серии.
+              <div className="field" style={{ marginBottom: 12 }}>
+                <span>Статус</span>
+                <select
+                  className="select"
+                  value={entry.data?.status ?? ""}
+                  onChange={(e) => changeStatus(e.target.value)}
+                >
+                  <option value="">Не в списке</option>
+                  {Object.entries(STATUS_LABELS).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
               </div>
-              <button
-                className="btn small"
-                onClick={() =>
-                  setSourceTarget({ season: openSeason ?? 1, episode: 1 })
-                }
-              >
-                <Icon name="link" size={14} /> Управлять источниками
-              </button>
+              <div className="field" style={{ marginBottom: 12 }}>
+                <span>Оценка</span>
+                <Stars
+                  value={entry.data?.rating ?? 0}
+                  onSet={async (v) => {
+                    try {
+                      await Library.SetRating(id, v);
+                      entry.reload();
+                    } catch (err) {
+                      toast(errorText(err), "error");
+                    }
+                  }}
+                />
+              </div>
+              <div className="field">
+                <span>Заметка</span>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 70 }}
+                  value={note}
+                  onChange={(e) => {
+                    setNote(e.target.value);
+                    setNoteDirty(true);
+                  }}
+                  onBlur={async () => {
+                    if (!noteDirty) return;
+                    try {
+                      await Library.SetNote(id, note);
+                      setNoteDirty(false);
+                      entry.reload();
+                    } catch (err) {
+                      toast(errorText(err), "error");
+                    }
+                  }}
+                />
+              </div>
             </div>
           </aside>
         </div>
       </div>
 
-      {downloadTarget ? (
-        <DownloadDialog
+      {seriesSeason !== null ? (
+        <SeriesDownloadDialog
           titleId={id}
           titleName={d.name}
-          season={downloadTarget.season}
-          episode={downloadTarget.episode}
-          onClose={() => setDownloadTarget(null)}
+          season={seriesSeason}
+          episodes={seriesEpisodes}
+          onClose={() => setSeriesSeason(null)}
         />
       ) : null}
 
-      {sourceTarget ? (
-        <SourceDialog
+      {downloadTarget ? (
+        <SeriesDownloadDialog
           titleId={id}
-          season={sourceTarget.season}
-          episode={sourceTarget.episode}
-          onClose={() => setSourceTarget(null)}
+          titleName={d.name}
+          season={downloadTarget.season}
+          episodeNumber={downloadTarget.episode}
+          episodes={downloadEpisodes}
+          onClose={() => setDownloadTarget(null)}
         />
       ) : null}
 
       {playerFile ? (
         <PlayerModal file={playerFile} onClose={() => setPlayerFile(null)} />
       ) : null}
+
+      {posterOpen ? (
+        <Lightbox
+          src={imageUrl(d.posterLarge || d.posterPath, "original")}
+          preview={imageUrl(d.posterPath, "w780")}
+          alt={d.name}
+          onClose={() => setPosterOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+// График выхода серий: прошедшие — приглушённо, ближайшая серия подсвечена.
+function SchedulePanel({ schedule }: { schedule: EpisodeAir[] }) {
+  const today = new Date().toISOString().slice(0, 10);
+  const sorted = [...schedule]
+    .filter((e) => e.date)
+    .sort((a, b) =>
+      a.season !== b.season ? a.season - b.season : a.episode - b.episode,
+    );
+  const nextIdx = sorted.findIndex((e) => e.date >= today);
+  return (
+    <div className="panel">
+      <div className="panel-title" style={{ fontSize: 16 }}>
+        График выхода
+      </div>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {sorted.map((e, i) => {
+          const aired = e.date < today;
+          const isNext = i === nextIdx;
+          return (
+            <span
+              key={`${e.season}-${e.episode}`}
+              className="badge"
+              style={
+                isNext
+                  ? {
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-strong)",
+                    }
+                  : aired
+                    ? { opacity: 0.55 }
+                    : undefined
+              }
+              title={aired ? "Серия вышла" : "Запланировано"}
+            >
+              S{String(e.season).padStart(2, "0")}E
+              {String(e.episode).padStart(2, "0")} · {formatDate(e.date)}
+              {isNext ? " · следующая" : ""}
+            </span>
+          );
+        })}
+      </div>
     </div>
   );
 }

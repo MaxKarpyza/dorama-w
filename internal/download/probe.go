@@ -16,12 +16,22 @@ import (
 
 // Probe inspects a URL and reports the media kind and available variants.
 func (m *Manager) Probe(ctx context.Context, rawURL string) (*models.ProbeResult, error) {
+	return m.ProbeHeaders(ctx, rawURL, nil)
+}
+
+// ProbeHeaders probes a URL with source headers applied.
+func (m *Manager) ProbeHeaders(ctx context.Context, rawURL string, headers map[string]string) (*models.ProbeResult, error) {
+	return m.ProbeHeadersProxy(ctx, rawURL, headers, "")
+}
+
+// ProbeHeadersProxy probes a URL through an optional per-job HTTP proxy.
+func (m *Manager) ProbeHeadersProxy(ctx context.Context, rawURL string, headers map[string]string, proxy string) (*models.ProbeResult, error) {
 	rawURL = strings.TrimSpace(rawURL)
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("нужна ссылка http(s)")
 	}
-	doer := m.doer()
+	doer := m.doerFor(headers, proxy)
 	head, _, contentType, err := doer.headBytes(ctx, rawURL, 8192)
 	if err != nil {
 		return nil, err

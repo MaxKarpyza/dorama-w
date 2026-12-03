@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Экран загрузки (legacy windowBackground, Android 7–11).
+  Градиент + глиф бренда по центру; на Android 12+ используется системный
+  splash из values-v31/themes.xml с тем же фоном и иконкой.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/splash_background" />
+    <item
+        android:width="132dp"
+        android:height="132dp"
+        android:gravity="center"
+        android:drawable="@drawable/ic_launcher_foreground" />
+</layer-list>

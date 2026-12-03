@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 
 	"doramaw/internal/models"
 )
@@ -27,8 +26,7 @@ func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	dsn := "file:" + filepath.ToSlash(path) + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open(driverName, dsn(path))
 	if err != nil {
 		return nil, err
 	}
@@ -55,8 +53,38 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version >= 1 {
+	if version >= 5 {
 		return nil
+	}
+	if version == 4 {
+		return s.migrateV5()
+	}
+	if version == 3 {
+		if err := s.migrateV4(); err != nil {
+			return err
+		}
+		return s.migrateV5()
+	}
+	if version == 2 {
+		if err := s.migrateV3(); err != nil {
+			return err
+		}
+		if err := s.migrateV4(); err != nil {
+			return err
+		}
+		return s.migrateV5()
+	}
+	if version == 1 {
+		if err := s.migrateV2(); err != nil {
+			return err
+		}
+		if err := s.migrateV3(); err != nil {
+			return err
+		}
+		if err := s.migrateV4(); err != nil {
+			return err
+		}
+		return s.migrateV5()
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -110,7 +138,9 @@ func (s *Store) migrate() error {
 			speed_bps INTEGER NOT NULL DEFAULT 0, segments_done INTEGER NOT NULL DEFAULT 0,
 			segments_total INTEGER NOT NULL DEFAULT 0, output_path TEXT NOT NULL DEFAULT '',
 			tmp_dir TEXT NOT NULL DEFAULT '', source_id INTEGER NOT NULL DEFAULT 0,
-			created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+			headers_json TEXT NOT NULL DEFAULT '{}', episode_id INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL, proxy TEXT NOT NULL DEFAULT '',
+			translation TEXT NOT NULL DEFAULT '', conflict TEXT NOT NULL DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS download_segments (
 			job_id TEXT NOT NULL, idx INTEGER NOT NULL, url TEXT NOT NULL,
 			range_start INTEGER NOT NULL DEFAULT -1, range_end INTEGER NOT NULL DEFAULT -1,
@@ -128,10 +158,137 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS local_files_title_idx ON local_files(title_id)`,
 		`CREATE TABLE IF NOT EXISTS library_folders (
 			path TEXT PRIMARY KEY, added_at TEXT NOT NULL)`,
-		`PRAGMA user_version = 1`,
+		`PRAGMA user_version = 4`,
+		`CREATE TABLE IF NOT EXISTS subscriptions (
+			title_id TEXT PRIMARY KEY, title_name TEXT NOT NULL DEFAULT '',
+			poster_path TEXT NOT NULL DEFAULT '', translation_id INTEGER NOT NULL DEFAULT 0,
+			source_id INTEGER NOT NULL DEFAULT 0, season INTEGER NOT NULL DEFAULT 1,
+			from_episode INTEGER NOT NULL DEFAULT 1, max_quality INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1, last_episode INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			last_check_at TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '')`,
 	}
 	for _, stmt := range stmts {
 		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("migration: %w: %s", err, firstLine(stmt))
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV2() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS subscriptions (
+			title_id TEXT PRIMARY KEY, title_name TEXT NOT NULL DEFAULT '',
+			poster_path TEXT NOT NULL DEFAULT '', translation_id INTEGER NOT NULL DEFAULT 0,
+			source_id INTEGER NOT NULL DEFAULT 0, season INTEGER NOT NULL DEFAULT 1,
+			from_episode INTEGER NOT NULL DEFAULT 1, max_quality INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1, last_episode INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+			last_check_at TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '')`,
+		`ALTER TABLE download_jobs ADD COLUMN headers_json TEXT NOT NULL DEFAULT '{}'`,
+		`ALTER TABLE download_jobs ADD COLUMN episode_id INTEGER NOT NULL DEFAULT 0`,
+		`PRAGMA user_version = 2`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migration: %w: %s", err, firstLine(stmt))
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV3() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmts := []string{
+		`ALTER TABLE download_jobs ADD COLUMN proxy TEXT NOT NULL DEFAULT ''`,
+		`PRAGMA user_version = 3`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("migration: %w: %s", err, firstLine(stmt))
+		}
+	}
+	return tx.Commit()
+}
+
+// migrateV5 repairs local_files rows whose mtime was written as a text
+// timestamp instead of a Unix seconds integer (SetLocalFilePath used to write
+// NowStamp()). Rows holding a number already are left untouched.
+func (s *Store) migrateV5() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id, mtime FROM local_files WHERE typeof(mtime) = 'text'`)
+	if err != nil {
+		return err
+	}
+	type fix struct {
+		id  int64
+		unix int64
+	}
+	fixes := []fix{}
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		var unix int64
+		if t, err := time.Parse(stampLayout, raw); err == nil {
+			unix = t.Unix()
+		} else if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil {
+			unix = n
+		}
+		fixes = append(fixes, fix{id, unix})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(fixes) > 0 {
+		stmt, err := tx.Prepare(`UPDATE local_files SET mtime=? WHERE id=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, f := range fixes {
+			if _, err := stmt.Exec(f.unix, f.id); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) migrateV4() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmts := []string{
+		`ALTER TABLE download_jobs ADD COLUMN translation TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE download_jobs ADD COLUMN conflict TEXT NOT NULL DEFAULT ''`,
+		`PRAGMA user_version = 4`,
+	}
+	for _, stmt := range stmts {
+		if _, err := tx.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migration: %w: %s", err, firstLine(stmt))
 		}
 	}
@@ -158,17 +315,9 @@ func (s *Store) GetSettings() models.Settings {
 		settings.LibraryFolders = []string{}
 	}
 	if settings.DownloadDir == "" {
-		settings.DownloadDir = defaultDownloadDir()
+		settings.DownloadDir = models.DefaultDownloadDir()
 	}
 	return settings
-}
-
-func defaultDownloadDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "Downloads"
-	}
-	return filepath.Join(home, "Videos", "DoramaW")
 }
 
 func (s *Store) SaveSettings(settings models.Settings) error {
@@ -181,25 +330,21 @@ func (s *Store) SaveSettings(settings models.Settings) error {
 	return err
 }
 
-func (s *Store) GetToken() string {
-	var token string
-	if err := s.db.QueryRow(`SELECT value FROM settings WHERE key='tmdb_token'`).Scan(&token); err != nil {
-		return ""
-	}
-	return token
+// Catalog cache
+
+// CacheVersion returns the app version that filled the catalog cache.
+func (s *Store) CacheVersion() string {
+	var v string
+	_ = s.db.QueryRow(`SELECT value FROM settings WHERE key='cache_version'`).Scan(&v)
+	return v
 }
 
-func (s *Store) SetToken(token string) error {
-	if strings.TrimSpace(token) == "" {
-		_, err := s.db.Exec(`DELETE FROM settings WHERE key='tmdb_token'`)
-		return err
-	}
-	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES('tmdb_token',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, token)
+// SetCacheVersion remembers the app version that filled the catalog cache.
+func (s *Store) SetCacheVersion(v string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES('cache_version',?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, v)
 	return err
 }
-
-// Catalog cache
 
 func (s *Store) CacheGet(key string) ([]byte, bool) {
 	var body []byte

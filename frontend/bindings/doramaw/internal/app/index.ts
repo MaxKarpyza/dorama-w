@@ -3,12 +3,14 @@
 
 import * as CatalogService from "./catalogservice.js";
 import * as DownloadService from "./downloadservice.js";
+import * as EpisodeService from "./episodeservice.js";
 import * as LibraryService from "./libraryservice.js";
 import * as PlayerService from "./playerservice.js";
 import * as SettingsService from "./settingsservice.js";
 export {
     CatalogService,
     DownloadService,
+    EpisodeService,
     LibraryService,
     PlayerService,
     SettingsService

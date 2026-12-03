@@ -1,11 +1,13 @@
 package catalog
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
 	"html"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"os"
@@ -14,10 +16,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/dlecorfec/progjpeg"
 )
 
 // Images serves catalog artwork through the local asset server: posters and
-// backdrops are cached on disk, demo titles get a generated placeholder.
+// backdrops are cached on disk.
 type Images struct {
 	dir    string
 	maxMB  func() int
@@ -41,10 +45,6 @@ var imageSizes = map[string]bool{
 func (i *Images) Serve(w http.ResponseWriter, r *http.Request, size, src string) bool {
 	if size == "" || src == "" {
 		return false
-	}
-	if strings.HasPrefix(src, "demo:") {
-		i.serveDemo(w, src)
-		return true
 	}
 	if !imageSizes[size] {
 		return false
@@ -100,6 +100,7 @@ func (i *Images) serveTMDB(w http.ResponseWriter, r *http.Request, size, src str
 		writePlaceholder(w, "?")
 		return
 	}
+	body = asProgressive(body)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o644); err == nil {
 		_ = os.Rename(tmp, path)
@@ -108,18 +109,6 @@ func (i *Images) serveTMDB(w http.ResponseWriter, r *http.Request, size, src str
 	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
 	_, _ = w.Write(body)
 	i.maybeGC()
-}
-
-func (i *Images) serveDemo(w http.ResponseWriter, src string) {
-	parts := strings.SplitN(src, ":", 3)
-	letter := "?"
-	if len(parts) == 3 && parts[2] != "" {
-		letter = parts[2]
-	}
-	if len([]rune(letter)) > 3 {
-		letter = string([]rune(letter)[:3])
-	}
-	writePosterSVG(w, letter, src)
 }
 
 // maybeGC evicts the oldest artwork when the cache grows beyond its budget.
@@ -178,8 +167,29 @@ func writePlaceholder(w http.ResponseWriter, letter string) {
 	writePosterSVG(w, letter, "placeholder")
 }
 
+// asProgressive re-encodes baseline JPEG as progressive so the webview draws
+// it blur-up while loading. Anything that is not a decodable JPEG is returned
+// unchanged.
+func asProgressive(body []byte) []byte {
+	if http.DetectContentType(body) != "image/jpeg" {
+		return body
+	}
+	img, err := jpeg.Decode(bytes.NewReader(body))
+	if err != nil {
+		return body
+	}
+	var out bytes.Buffer
+	if err := progjpeg.Encode(&out, img, &progjpeg.Options{Quality: 90, Progressive: true}); err != nil {
+		return body
+	}
+	if out.Len() == 0 || out.Len() > len(body)*4 {
+		return body
+	}
+	return out.Bytes()
+}
+
 // writePosterSVG draws a deterministic poster: gradient, grain circles and a
-// large initial. Used for the demo catalog and as an image fallback.
+// large initial. Used as an image fallback.
 func writePosterSVG(w http.ResponseWriter, letter, seed string) {
 	h := sha1.Sum([]byte(seed))
 	hue := int(h[0]) * 360 / 255
