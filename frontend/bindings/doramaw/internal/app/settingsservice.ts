@@ -41,6 +41,13 @@ export function Provider(): $CancellablePromise<models$0.ProviderInfo> {
     return $Call.ByID(3411463509);
 }
 
+/**
+ * Providers returns display info of every connected catalog.
+ */
+export function Providers(): $CancellablePromise<models$0.ProviderInfo[] | null> {
+    return $Call.ByID(1067774674);
+}
+
 export function Save($in: models$0.Settings): $CancellablePromise<models$0.Settings> {
     return $Call.ByID(2533957045, $in);
 }

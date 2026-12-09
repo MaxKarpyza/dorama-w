@@ -72,6 +72,7 @@ export default function App() {
   const narrow = useMediaQuery("(max-width: 900px)");
   const [settings, setSettings] = useState<Settings | null>(null);
   const [provider, setProvider] = useState<ProviderInfo | null>(null);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [version, setVersion] = useState("");
   const [bump, setBump] = useState(0);
   const [activeJobs, setActiveJobs] = useState(0);
@@ -81,12 +82,14 @@ export default function App() {
   >({});
 
   const refresh = useCallback(async () => {
-    const [nextSettings, nextProvider] = await Promise.all([
+    const [nextSettings, nextProvider, nextProviders] = await Promise.all([
       SettingsApi.Get(),
       SettingsApi.Provider(),
+      SettingsApi.Providers(),
     ]);
     setSettings(nextSettings);
     setProvider(nextProvider);
+    setProviders(nextProviders ?? []);
     setBump((n) => n + 1);
   }, []);
 
@@ -182,6 +185,14 @@ export default function App() {
     );
   }
 
+  const activeProvider =
+    route.path === "/series" || route.path.startsWith("/series/")
+      ? "serialy"
+      : "adrama";
+  const providerHosts = providers
+    .map((p) => p.apiHost)
+    .filter((h): h is string => !!h);
+
   return (
     <AppCtx.Provider
       value={{ settings, provider, version, bump, refresh, titleDownloads }}
@@ -219,20 +230,33 @@ export default function App() {
             })}
           </nav>
           <div className="sidebar-foot">
-            <span
-              className="provider-pill"
-              title={
-                provider?.apiHost
-                  ? `Сервер каталога: ${provider.apiHost}`
-                  : "Сервер каталога ещё не найден"
-              }
-            >
-              <span className="provider-dot" />
-              {provider?.name ?? "—"}
-            </span>
-            {provider?.apiHost ? (
-              <span className="provider-host" title={provider.apiHost}>
-                {provider.apiHost}
+            <div className="provider-list">
+              {providers.length > 0 ? (
+                providers.map((p) => (
+                  <span
+                    key={p.id}
+                    className={`provider-pill${activeProvider === p.id ? " on" : ""}`}
+                    title={
+                      p.notice ||
+                      (p.apiHost ? `Сервер каталога: ${p.apiHost}` : "")
+                    }
+                  >
+                    <span className="provider-dot" />
+                    {p.name}
+                  </span>
+                ))
+              ) : (
+                <span
+                  className="provider-pill"
+                  title="Сервер каталога ещё не найден"
+                >
+                  <span className="provider-dot" />—
+                </span>
+              )}
+            </div>
+            {providerHosts.length > 0 ? (
+              <span className="provider-host" title={providerHosts.join(" · ")}>
+                {providerHosts.join(" · ")}
               </span>
             ) : null}
             <span>v{version || "0.2.0"}</span>

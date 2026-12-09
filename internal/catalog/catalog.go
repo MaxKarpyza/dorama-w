@@ -206,21 +206,45 @@ func (s *Service) providerByID(id string) Provider {
 	return s.providers[id]
 }
 
-func (s *Service) Info() models.ProviderInfo {
-	p := s.active()
+// InfoFor returns display info of one provider; пустой id — активный каталог.
+func (s *Service) InfoFor(providerID string) models.ProviderInfo {
+	p := s.providerByID(providerID)
+	if p == nil {
+		return models.ProviderInfo{}
+	}
 	info := models.ProviderInfo{ID: p.ID(), Name: p.Name()}
-	info.Notice = "Каталог ADrama: метаданные, серии и источники видео приходят с сервера приложения."
-	// Хост победившего сервера для подписи в интерфейсе. Поиск сервера может
-	// занять несколько секунд на холодном старте — не держим вызов дольше 5 с.
-	if s.client != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if base, err := s.client.Base(ctx); err == nil {
-			info.APIHost = strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+	switch p.ID() {
+	case "serialy":
+		info.Notice = "Каталог serialy-novinki.vip: сериалы, поиск, страны и жанры."
+		info.APIHost = "serialy-novinki.vip"
+	default:
+		info.Notice = "Каталог ADrama: метаданные, серии и источники видео приходят с сервера приложения."
+		// Хост победившего сервера для подписи в интерфейсе. Поиск сервера может
+		// занять несколько секунд на холодном старте — не держим вызов дольше 5 с.
+		if s.client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if base, err := s.client.Base(ctx); err == nil {
+				info.APIHost = strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+			}
 		}
 	}
 	return info
 }
+
+// Providers returns display info of every connected catalog, ADrama first.
+func (s *Service) Providers() []models.ProviderInfo {
+	out := make([]models.ProviderInfo, 0, 2)
+	for _, id := range []string{"adrama", "serialy"} {
+		if s.providerByID(id) == nil {
+			continue
+		}
+		out = append(out, s.InfoFor(id))
+	}
+	return out
+}
+
+func (s *Service) Info() models.ProviderInfo { return s.InfoFor("") }
 
 // cacheKey hashes the arguments as JSON: %v glued string slices together with
 // spaces, so ["a","b"] and ["a b"] produced the same key.

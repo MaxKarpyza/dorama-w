@@ -129,6 +129,9 @@ func (s *SettingsService) ClearCache() error {
 
 func (s *SettingsService) Provider() models.ProviderInfo { return s.app.Catalog.Info() }
 
+// Providers returns display info of every connected catalog.
+func (s *SettingsService) Providers() []models.ProviderInfo { return s.app.Catalog.Providers() }
+
 func (s *SettingsService) Version() string { return s.app.Version }
 
 func (s *SettingsService) PickFolder(title string) (string, error) {

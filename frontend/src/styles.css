@@ -215,6 +215,12 @@ img {
   color: var(--muted);
 }
 
+.provider-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .provider-pill {
   display: inline-flex;
   align-items: center;
@@ -226,6 +232,10 @@ img {
   font-size: 11px;
   color: var(--text-dim);
   width: fit-content;
+}
+
+.provider-pill.on {
+  border-color: var(--teal);
 }
 
 .provider-dot {
