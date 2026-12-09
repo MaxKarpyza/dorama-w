@@ -21,7 +21,7 @@ const (
 var cvhAPIBase = "https://plapi.cdnvideohub.com/api/v1/player/sv"
 
 // episodePlayers — плееры в порядке обхода карточки и разбора спорных серий.
-var episodePlayers = []string{"cvh", "alloha", "obrut"}
+var episodePlayers = []string{"cvh", "alloha"}
 
 // playerSources — номер и имя источника по плееру.
 var playerSources = map[string]struct {
@@ -30,7 +30,6 @@ var playerSources = map[string]struct {
 }{
 	"cvh":    {1, "CDNVideoHub"},
 	"alloha": {2, "Alloha"},
-	"obrut":  {3, "Obrut"},
 }
 
 // titleEntry — карточка тайтла в кэше провайдера.
@@ -52,7 +51,7 @@ type mediaRef struct {
 	Episode  int
 	Voice    string
 	Kind     string // "voice" | "subtitles"
-	Player   string // "cvh" | "alloha" | "obrut"
+	Player   string // "cvh" | "alloha"
 	URL      string
 	FileID   int // alloha: id (file), для bnsi
 	VoiceTag int // alloha: id_translation
@@ -81,7 +80,7 @@ func (p *Provider) fetchTitleData(ctx context.Context, id string) (*titleData, e
 }
 
 // buildTitleData собирает серии из всех плееров страницы: сначала cvh,
-// затем alloha, затем obrut; внутри одного kind — в порядке страницы.
+// затем alloha; внутри одного kind — в порядке страницы.
 // Ошибку одного плеера игнорируем и идём к следующему.
 func buildTitleData(ctx context.Context, c *Client, tp TitlePage) (*titleData, error) {
 	var media []mediaRef
@@ -144,8 +143,6 @@ func playerMedia(ctx context.Context, c *Client, pl Player) ([]mediaRef, error) 
 		return cvhMedia(ctx, c, pl)
 	case "alloha":
 		return allohaMedia(ctx, c, pl)
-	case "obrut":
-		return obrutMedia(ctx, c, pl)
 	}
 	return nil, fmt.Errorf("serialy: неизвестный плеер %q", pl.Kind)
 }
@@ -197,27 +194,6 @@ func allohaMedia(ctx context.Context, c *Client, pl Player) ([]mediaRef, error) 
 	return out, nil
 }
 
-// obrutMedia загружает страницу плеера Obrut и превращает конфиг в mediaRef.
-func obrutMedia(ctx context.Context, c *Client, pl Player) ([]mediaRef, error) {
-	body, err := c.Get(ctx, pl.URL)
-	if err != nil {
-		return nil, err
-	}
-	items, err := ParseObrutPage(body)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]mediaRef, 0, len(items))
-	for _, it := range items {
-		out = append(out, mediaRef{
-			Season: it.Season, Episode: it.Episode, Voice: it.Voice,
-			Kind:   subtitleKind(IsSubtitlesVoice("", it.Voice)),
-			Player: "obrut", URL: it.URL,
-		})
-	}
-	return out, nil
-}
-
 // subtitleKind возвращает тип дорожки: субтитры или озвучка.
 func subtitleKind(isSubtitles bool) string {
 	if isSubtitles {
@@ -226,7 +202,7 @@ func subtitleKind(isSubtitles bool) string {
 	return "voice"
 }
 
-// playerRank возвращает место плеера в порядке cvh → alloha → obrut.
+// playerRank возвращает место плеера в порядке cvh → alloha.
 func playerRank(kind string) int {
 	for i, k := range episodePlayers {
 		if k == kind {
@@ -361,7 +337,7 @@ func titlePageURL(id string) string {
 }
 
 // EpisodeTranslationsAt возвращает переводы серии с источниками видео:
-// для каждого перевода источники в порядке плееров cvh → alloha → obrut.
+// для каждого перевода источники в порядке плееров cvh → alloha.
 func (p *Provider) EpisodeTranslationsAt(ctx context.Context, id string, season, episode int) ([]models.Translation, error) {
 	data, err := p.fetchTitleData(ctx, id)
 	if err != nil {

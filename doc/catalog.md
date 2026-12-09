@@ -337,7 +337,7 @@ memo, поэтому долгий TTL не мешает свежести спи�
 ### Серии и переводы
 
 `Seasons`/`Season`/`Tracks`/`EpisodeTranslations` собираются из плееров, приоритет
-CDNVideoHub → Alloha → Obrut:
+CDNVideoHub → Alloha:
 
 - **CDNVideoHub** — GET `https://plapi.cdnvideohub.com/api/v1/player/sv/playlist?pub=…&aggr=…&id=…`
   (`ParseCDNVideoHub`): элементы `vkId`, `voiceStudio`, `voiceType`, `season`, `episode`.
@@ -345,12 +345,10 @@ CDNVideoHub → Alloha → Obrut:
 - **Alloha** — страница плеера с `fileList = JSON.parse('…')` (`ParseAllohaPage`):
   вложенные `{сезон: {серия: {tN: узел}}}`, узел даёт `id` (fileID), `id_translation`,
   `translation`, `quality`. Для потока нужен POST `/bnsi/movies/{fileID}`.
-- **Obrut** — base64-конфиг `new Player("…")` с маркерными вставками
-  (`ParseObrutPage`): дерево сезон → серия → перевод, поток вида
-  `[1080p]https://…`.
+- **Obrut** не используется: страница плеера отвечает 403, конфиг не разбирается.
 
-ID серии — `season*10000 + episode`; источники получают `SourceID` 1/2/3
-(CDNVideoHub/Alloha/Obrut), у Alloha в `EpisodeID` лежит fileID, в `LinkID` — voice tag.
+ID серии — `season*10000 + episode`; источники получают `SourceID` 1/2
+(CDNVideoHub/Alloha), у Alloha в `EpisodeID` лежит fileID, в `LinkID` — voice tag.
 
 ### Кэш
 
@@ -460,7 +458,7 @@ MP4-варианту (1080, если MP4 нет), а при равном кач�
    30 с, сервер отвечает `config_update` с `edge_hash`. `edge_hash` действителен
    только для объявленного в сокете качества и дорожки.
 5. Запросы к CDN идут с `Authorizations: Bearer <pnk>`, `Accepts-Controls:
-   <edge_hash>`, `Origin`/`Referer` плеера и браузерным UA.
+<edge_hash>`, `Origin`/`Referer` плеера и браузерным UA.
 
 **Квота.** CDN отдаёт не больше 20% плейлиста на пару «IP + UA» (145 сегментов
 из 725), затем `403 session_blocked`; ожидание и отчёты о прогрессе квоту не

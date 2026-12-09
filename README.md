@@ -54,3 +54,4 @@ task build:server                       # bin/doramaw-server.exe
 Подробности — в [`doc/README.md`](doc/README.md): архитектура, каталог и источники,
 загрузки, хранение данных, бэкенд, фронтенд, сборка, диагностика.
 История изменений — [`doc/changelog.md`](doc/changelog.md).
+
