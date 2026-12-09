@@ -168,6 +168,9 @@ export default function CatalogPage({
     restoring ? memoryTotalPages : 1,
   );
   const [reachedEnd, setReachedEnd] = useState(false);
+  // Цепочка автозагрузки страниц поиска прервана ошибкой: далее страницы
+  // подгружаются только прокруткой.
+  const [searchBroken, setSearchBroken] = useState(false);
   const [dubCounts, setDubCounts] =
     useState<Record<string, number>>(memoryDubCounts);
   const itemsRef = useRef<Title[]>(restoring ? (memoryItems ?? []) : []);
@@ -177,6 +180,12 @@ export default function CatalogPage({
 
   // На мобильном схлопывание не вводится — компактный режим только на десктопе.
   const compact = !narrow && scrolledDown;
+  // При активном поиске все страницы выдачи подгружаются автоматически одна
+  // за другой, не дожидаясь прокрутки; наблюдатель прокрутки в этом режиме
+  // не участвует (иначе два «движка» пагинации перескочили бы страницу).
+  const searchActive = query !== "";
+  const searchPending =
+    searchActive && !searchBroken && !reachedEnd && page < totalPages;
   const canLoadMore = page < totalPages && !reachedEnd;
 
   // Число серий с озвучкой запрашивается один раз на тайтл (бэкенд кэширует
@@ -240,7 +249,11 @@ export default function CatalogPage({
   const observerRef = useRef<IntersectionObserver | null>(null);
   const canLoadMoreRef = useRef(false);
   const pendingRef = useRef(false);
+  const searchActiveRef = useRef(false);
+  const searchBrokenRef = useRef(false);
   canLoadMoreRef.current = canLoadMore;
+  searchActiveRef.current = searchActive;
+  searchBrokenRef.current = searchBroken;
 
   const attachSentinel = useCallback(
     (node: HTMLDivElement | null) => {
@@ -251,6 +264,9 @@ export default function CatalogPage({
         (entries) => {
           if (!entries.some((e) => e.isIntersecting)) return;
           if (!canLoadMoreRef.current || pendingRef.current) return;
+          // В режиме поиска страницы тянет автоцепочка; наблюдатель
+          // включается, только если цепочка оборвалась ошибкой.
+          if (searchActiveRef.current && !searchBrokenRef.current) return;
           pendingRef.current = true;
           setPage((p) => p + 1);
         },
@@ -441,6 +457,7 @@ export default function CatalogPage({
     setPage(1);
     setItems([]);
     setReachedEnd(false);
+    setSearchBroken(false);
     setLoading(true);
     // Черновик поиска мог ещё не пройти дебаунс: применяем его сразу,
     // иначе запрос уйдёт со старым query и список мелькёт без фильтра
@@ -478,6 +495,8 @@ export default function CatalogPage({
       }
       restoreScrollRef.current = null;
       setLoading(false);
+      // Поиск мог не успеть загрузить все страницы до ухода с экрана.
+      if (searchPending) setPage((p) => p + 1);
       return;
     }
     skipRestoreRef.current = false;
@@ -510,26 +529,40 @@ export default function CatalogPage({
           (t) =>
             !(hideNoEpisodes && t.kind !== "movie" && (t.episodes ?? 0) <= 0),
         );
+        let exhausted = false;
         if (first) {
           itemsRef.current = rows;
           setItems(rows);
-          setReachedEnd(rows.length === 0);
+          exhausted = rows.length === 0;
+          setReachedEnd(exhausted);
         } else {
           const seen = new Set(itemsRef.current.map((t) => t.id));
           const added = rows.filter((t) => !seen.has(t.id));
           if (added.length === 0) {
+            exhausted = true;
             setReachedEnd(true);
           } else {
             itemsRef.current = [...itemsRef.current, ...added];
             setItems(itemsRef.current);
           }
         }
-        setTotalPages(result.totalPages || 1);
+        const total = result.totalPages || 1;
+        setTotalPages(total);
         setError(undefined);
         // Счётчики озвучки запрашиваем только для дорам.
         if (provider === "adrama") loadDubCounts(rows);
+        // Поиск показывает все результаты сразу: следующая страница
+        // подгружается автоматически, не дожидаясь прокрутки.
+        if (searchActive && !exhausted && page < total) {
+          setPage((p) => p + 1);
+        }
       })
-      .catch((err) => current() && setError(errorText(err)))
+      .catch((err) => {
+        if (!current()) return;
+        setError(errorText(err));
+        // Обрыв цепочки поиска: дальше страницы подгружаются прокруткой.
+        if (searchActive) setSearchBroken(true);
+      })
       .finally(() => {
         if (!current()) return;
         setLoading(false);
@@ -818,7 +851,7 @@ export default function CatalogPage({
             style={{ justifyContent: "center", marginTop: 28 }}
             ref={attachSentinel}
           >
-            {loadingMore ? (
+            {loadingMore || searchPending ? (
               <span className="load-more-progress">Загружаем ещё серии…</span>
             ) : canLoadMore ? (
               <span className="subtle">

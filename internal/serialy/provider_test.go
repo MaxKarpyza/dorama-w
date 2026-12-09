@@ -282,8 +282,8 @@ func TestProviderSearch(t *testing.T) {
 	if gotQuery != "тест" {
 		t.Errorf("story = %q, нужно %q", gotQuery, "тест")
 	}
-	if gotStart != "0" {
-		t.Errorf("search_start = %q, нужно 0", gotStart)
+	if gotStart != "1" {
+		t.Errorf("search_start = %q, нужно 1 (номер страницы, не смещение)", gotStart)
 	}
 	if page.TotalResults != 14 {
 		t.Errorf("TotalResults = %d, нужно 14", page.TotalResults)
@@ -293,6 +293,15 @@ func TestProviderSearch(t *testing.T) {
 	}
 	if len(page.Items) != 1 || page.Items[0].ID != "5001" {
 		t.Errorf("Items = %+v, нужно 1 карточку 5001", page.Items)
+	}
+
+	// Страница 2 уходит как search_start=2: сайт трактует параметр как номер
+	// страницы, смещение (page-1)*10 приводило к пустой выдаче после второй.
+	if _, err := p.Search(ctx, "тест", 2, false); err != nil {
+		t.Fatalf("Search page 2: %v", err)
+	}
+	if gotStart != "2" {
+		t.Errorf("search_start для страницы 2 = %q, нужно 2", gotStart)
 	}
 
 	empty, err := p.Search(ctx, "   ", 1, false)

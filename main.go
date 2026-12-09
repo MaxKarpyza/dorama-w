@@ -22,7 +22,7 @@ const instanceID = "app.doramaw.desktop"
 //go:embed all:frontend/dist
 var assets embed.FS
 
-var version = "0.3.71"
+var version = "0.3.74"
 
 // Android пересоздаёт активность и вызывает main повторно в том же процессе,
 // поэтому регистрация событий и запуск GUI выполняются один раз на процесс.
@@ -206,12 +206,3 @@ func copyFile(src, dst string) error {
 	}
 	return out.Sync()
 }
-
-
-
-
-
-
-
-
-

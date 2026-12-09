@@ -89,7 +89,10 @@ func (p *Provider) Home(ctx context.Context) ([]models.HomeSection, error) {
 	return nil, nil
 }
 
-// Search ищет по сайту: страница результатов — 10 карточек.
+// Search ищет по сайту: страница результатов — 10 карточек. Параметр
+// search_start у сайта — номер страницы, а не смещение: страница 2 — это
+// search_start=2 (результаты 11–20), смещение (page-1)*10 сайт трактует как
+// номер страницы и уходит в пустоту после второй.
 func (p *Provider) Search(ctx context.Context, query string, page int, includeAdult bool) (models.Page, error) {
 	if page <= 0 {
 		page = 1
@@ -98,7 +101,7 @@ func (p *Provider) Search(ctx context.Context, query string, page int, includeAd
 		return models.Page{Page: page, Items: []models.Title{}}, nil
 	}
 	u := fmt.Sprintf("/index.php?do=search&subaction=search&story=%s&search_start=%d&full_search=0",
-		url.QueryEscape(query), (page-1)*searchPerPage)
+		url.QueryEscape(query), page)
 	body, err := p.c.Get(ctx, u)
 	if err != nil {
 		return models.Page{}, err
