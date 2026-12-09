@@ -14,8 +14,8 @@ android {
         applicationId = "ru.doramaw.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3050
-        versionName = "0.3.50"
+        versionCode = 3051
+        versionName = "0.3.51"
 
         // Configure supported ABIs
         ndk {

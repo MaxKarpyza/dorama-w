@@ -1,12 +1,12 @@
 {
   "fixed": {
-    "file_version": "0.3.50",
-    "product_version": "0.3.50"
+    "file_version": "0.3.51",
+    "product_version": "0.3.51"
   },
   "info": {
     "0409": {
-      "FileVersion": "0.3.50",
-      "ProductVersion": "0.3.50",
+      "FileVersion": "0.3.51",
+      "ProductVersion": "0.3.51",
       "CompanyName": "DoramaW",
       "FileDescription": "Dorama catalog with downloads",
       "LegalCopyright": "(c) 2026 DoramaW",

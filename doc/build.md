@@ -58,6 +58,30 @@ task run:server
 Тот же Go-код с тегом `server`; платформенные файлы используют десктопные ветки.
 Для обычной работы не нужен.
 
+## Linux
+
+Linux не обязательно иметь локально — сборка идёт в GitHub Actions на
+`ubuntu-24.04` (`.github/workflows/release.yml`).
+
+```
+task build                        # bin/doramaw (нативная сборка на Linux)
+VERSION=0.3.51 GOARCH=amd64 task create:deb
+VERSION=0.3.51 GOARCH=amd64 task create:rpm
+```
+
+Пакеты описывает `build/linux/nfpm/nfpm.yaml`: версия берётся из `VERSION`,
+зависимости — GTK4 и WebKitGTK 6.0. Иконка и `.desktop` генерируются
+`generate:dotdesktop`.
+
+С Windows без Linux можно собрать только CGO-free вариант (экспериментальный
+бэкенд Wails; GUI всё равно требует установленных GTK4/WebKitGTK 6.0):
+
+```
+$env:GOOS="linux"; $env:CGO_ENABLED="0"; go build -tags production,purego -o bin/doramaw
+```
+
+Полноценные `.deb`/`.rpm` и AppImage делаются на Linux-раннере.
+
 ## Android
 
 ```
@@ -116,12 +140,14 @@ pwsh -File scripts/build-android.ps1 -SkipFrontend      # не пересоби�
 
 Все сборки — только в `bin/`; портативные данные — `bin/data`.
 
-| Что             | Команда                                | Путь                              |
-| --------------- | -------------------------------------- | --------------------------------- |
-| Windows exe     | `task build`                           | `bin/doramaw.exe`                 |
-| Установщик NSIS | `task package`                         | `bin/doramaw-amd64-installer.exe` |
-| Android APK     | `pwsh -File scripts/build-android.ps1` | `bin/doramaw.apk`                 |
-| Server          | `task build:server`                    | `bin/doramaw-server.exe`          |
+| Что             | Команда                                | Путь                                     |
+| --------------- | -------------------------------------- | ---------------------------------------- |
+| Windows exe     | `task build`                           | `bin/doramaw.exe`                        |
+| Установщик NSIS | `task package`                         | `bin/doramaw-amd64-installer.exe`        |
+| Android APK     | `pwsh -File scripts/build-android.ps1` | `bin/doramaw.apk`                        |
+| Server          | `task build:server`                    | `bin/doramaw-server.exe`                 |
+| Linux бинарник  | `task build` (на Linux)                | `bin/doramaw`                            |
+| Linux пакеты    | `task create:deb`, `task create:rpm`   | `bin/doramaw_*.deb`, `bin/doramaw-*.rpm` |
 
 В корне репозитория exe/apk не держим.
 
@@ -160,3 +186,19 @@ cd frontend && pnpm build
 5. `task build` → проверить, что `bin/doramaw.exe` запускается.
 6. При необходимости `task package` и/или `pwsh -File scripts/build-android.ps1`.
 7. Проверить, что в `bin/` лежат только актуальные артефакты.
+
+## Релиз на GitHub
+
+```
+git tag v0.3.51
+git push origin v0.3.51
+```
+
+Тег запускает `.github/workflows/release.yml`:
+
+- Windows (`windows-latest`): `task package` → портативный exe и установщик NSIS;
+- Linux (`ubuntu-24.04`): `task build` → бинарник, `.deb` и `.rpm`;
+- джоб `release` прикрепляет файлы к GitHub Release.
+
+Ручной запуск — `workflow_dispatch`: собирает артефакты без публикации релиза.
+Android APK в CI пока не собирается — только локально скриптом.

@@ -3,26 +3,26 @@
 #
 # The lines below are called `modelines`. See `:help modeline`
 
-name: "doramaw.exe"
+name: "doramaw"
 arch: ${GOARCH}
 platform: "linux"
-version: "0.1.0"
+version: "${VERSION}"
 section: "default"
 priority: "extra"
 maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
-description: "Dorama catalog with downloads"
+description: "Каталог дорам с загрузками"
 vendor: "DoramaW"
-homepage: "https://wails.io"
+homepage: "https://github.com/MaxKarpyza/dorama-w"
 license: "MIT"
 release: "1"
 
 contents:
-  - src: "./bin/doramaw.exe"
-    dst: "/usr/local/bin/doramaw.exe"
+  - src: "./bin/doramaw"
+    dst: "/usr/local/bin/doramaw"
   - src: "./build/appicon.png"
-    dst: "/usr/share/icons/hicolor/128x128/apps/doramaw.exe.png"
-  - src: "./build/linux/doramaw.exe.desktop"
-    dst: "/usr/share/applications/doramaw.exe.desktop"
+    dst: "/usr/share/icons/hicolor/512x512/apps/doramaw.png"
+  - src: "./build/linux/doramaw.desktop"
+    dst: "/usr/share/applications/doramaw.desktop"
 
 # Default dependencies for the GTK4 + WebKitGTK 6.0 stack (Ubuntu 24.04+ / Debian 13+)
 depends:
