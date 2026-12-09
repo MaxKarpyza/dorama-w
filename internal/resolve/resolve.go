@@ -33,6 +33,8 @@ type Request struct {
 	MaxQuality    int    `json:"maxQuality,omitempty"`
 	MaxQualitySet bool   `json:"maxQualitySet,omitempty"`
 	Referer       string `json:"referer,omitempty"`
+	Season        int    `json:"season,omitempty"`
+	Episode       int    `json:"episode,omitempty"`
 }
 
 // Media is one resolved stream.
@@ -48,7 +50,7 @@ type Media struct {
 
 // BrowserResolver получает прямую HLS-ссылку, выполняя JS-плеер в браузере.
 type BrowserResolver interface {
-	StreamURL(ctx context.Context, pageURL string) (string, error)
+	StreamURL(ctx context.Context, pageURL string, season, episode int) (string, error)
 }
 
 // ErrNoSources reports that the source cannot be resolved outside a WebView.
@@ -74,6 +76,40 @@ func New(api *adrama.Client, hc *http.Client) *Resolver {
 
 // SetBrowser задаёт резолвер, который умеет доставать поток из JS-плеера.
 func (r *Resolver) SetBrowser(b BrowserResolver) { r.browser = b }
+
+const browserScheme = "browser://"
+
+// BrowserMarker — непрозрачная ссылка, которую менеджер загрузок раскрывает
+// браузерным резолвом непосредственно перед стартом задачи.
+func BrowserMarker(pageURL, playerURL string, season, episode int) string {
+	enc := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	return browserScheme + enc(pageURL) + "|" + enc(playerURL) + "|" + strconv.Itoa(season) + "|" + strconv.Itoa(episode)
+}
+
+// ParseBrowserMarker разбирает BrowserMarker; ok=false для обычных ссылок.
+func ParseBrowserMarker(raw string) (pageURL, playerURL string, season, episode int, ok bool) {
+	if !strings.HasPrefix(raw, browserScheme) {
+		return "", "", 0, 0, false
+	}
+	parts := strings.Split(strings.TrimPrefix(raw, browserScheme), "|")
+	if len(parts) != 4 {
+		return "", "", 0, 0, false
+	}
+	dec := func(s string) string {
+		b, err := base64.RawURLEncoding.DecodeString(s)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	pageURL, playerURL = dec(parts[0]), dec(parts[1])
+	season, _ = strconv.Atoi(parts[2])
+	episode, _ = strconv.Atoi(parts[3])
+	if pageURL == "" || playerURL == "" || season <= 0 || episode <= 0 {
+		return "", "", 0, 0, false
+	}
+	return pageURL, playerURL, season, episode, true
+}
 
 // clientFor returns an HTTP client that goes through the given proxy URL.
 func (r *Resolver) clientFor(proxy string) *http.Client {
@@ -251,7 +287,32 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) ([]Media, error) {
 		}
 	}
 	if IsAlloha(req.URL) {
-		return r.resolveAlloha(ctx, req, req.Proxy)
+		media, allohaErr := r.resolveAlloha(ctx, req, req.Proxy)
+		if allohaErr == nil && len(media) > 0 {
+			return media, nil
+		}
+		// API Alloha отвечает 404 из-за подписи Borth: отдаём маркер, менеджер
+		// загрузок резолвит его браузером прямо перед стартом задачи.
+		if r.browser != nil && req.Referer != "" && req.Season > 0 && req.Episode > 0 {
+			ua := r.ua
+			if ua == "" {
+				ua = defaultUA
+			}
+			return []Media{{
+				URL:  BrowserMarker(req.Referer, req.URL, req.Season, req.Episode),
+				Kind: "browser",
+				Headers: map[string]string{
+					"User-Agent": ua,
+					"Origin":     allohaOrigin(req.URL),
+					"Referer":    req.URL,
+				},
+				Proxy: req.Proxy,
+			}}, nil
+		}
+		if allohaErr != nil {
+			return nil, allohaErr
+		}
+		return nil, ErrNoSources
 	}
 	if IsDirectMedia(req.URL) {
 		if media, err := r.resolveDirect(ctx, req, req.Proxy); err == nil && len(media) > 0 {

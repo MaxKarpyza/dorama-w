@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,6 +33,7 @@ type App struct {
 	Tools     *media.Tools
 	Scanner   *library.Scanner
 	Resolver  *resolve.Resolver
+	Browser   *browser.Resolver
 
 	DataDir  string
 	CacheDir string
@@ -118,7 +121,27 @@ func New(dataDir, version string) (*App, error) {
 	})
 	a.Downloads.OnState = a.syncForeground
 	a.Resolver = resolve.New(a.Catalog.Client(), httpClient)
-	a.Resolver.SetBrowser(browser.New(dataDir, func() string { return a.Settings().BrowserPath }))
+	a.Browser = browser.New(dataDir, func() string { return a.Settings().BrowserPath })
+	a.Resolver.SetBrowser(a.Browser)
+	a.Downloads.SetBrowserResolver(func(ctx context.Context, marker string) (string, map[string]string, error) {
+		pageURL, playerURL, season, episode, ok := resolve.ParseBrowserMarker(marker)
+		if !ok {
+			return "", nil, errors.New("некорректная браузерная ссылка")
+		}
+		link, err := a.Browser.StreamURL(ctx, pageURL, season, episode)
+		if err != nil {
+			return "", nil, err
+		}
+		origin := ""
+		if u, perr := url.Parse(playerURL); perr == nil && u.Scheme != "" && u.Host != "" {
+			origin = u.Scheme + "://" + u.Host
+		}
+		return link, map[string]string{
+			"User-Agent": resolve.DefaultUA,
+			"Origin":     origin,
+			"Referer":    playerURL,
+		}, nil
+	})
 	a.Scanner = &library.Scanner{Store: st, Tools: a.Tools, Emit: func(p models.ScanProgress) {
 		a.emit("scan:progress", p)
 	}}

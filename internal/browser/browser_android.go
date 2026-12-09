@@ -14,6 +14,6 @@ func New(dataDir string, browserPath func() string) *Resolver {
 }
 
 // StreamURL на Android всегда возвращает ошибку.
-func (r *Resolver) StreamURL(ctx context.Context, pageURL string) (string, error) {
+func (r *Resolver) StreamURL(ctx context.Context, pageURL string, season, episode int) (string, error) {
 	return "", errors.New("браузерный резолв недоступен на Android")
 }

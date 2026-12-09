@@ -543,7 +543,7 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 				EpisodeID: src.EpisodeID, ReleaseID: releaseID(req.TitleID),
 				TranslationID: tr.ID, Action: "download",
 				MaxQuality: req.MaxQuality, MaxQualitySet: true,
-				Referer: src.Referer,
+				Referer: src.Referer, Season: req.Season, Episode: req.Episode,
 			})
 			if err != nil || len(media) == 0 {
 				msg := "источник недоступен"
@@ -603,6 +603,9 @@ func usableSources(list []models.TranslationSource) []models.TranslationSource {
 // byte-range 206) before the job is queued. Some CDNs (VK/OK) reject Range
 // probes with HTTP 400, so a plain GET is tried as a fallback.
 func (a *App) verifyMedia(ctx context.Context, m resolve.Media) error {
+	if m.Kind == "browser" {
+		return nil
+	}
 	vctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	client := a.httpWithProxy(m.Proxy)

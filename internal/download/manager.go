@@ -48,6 +48,10 @@ type Manager struct {
 	probeFn  ProbeFunc
 	keyCache keyCache
 
+	// browserResolve раскрывает browser://-маркер в реальную ссылку перед
+	// стартом задачи (задаётся приложением, см. SetBrowserResolver).
+	browserResolve func(ctx context.Context, marker string) (string, map[string]string, error)
+
 	// OnState is called after every job status change (Android keeps the
 	// foreground service in sync with the queue through it).
 	OnState func()
@@ -94,6 +98,11 @@ func NewManager(st *store.Store, settings func() models.Settings, emit func(stri
 }
 
 func (m *Manager) SetProbe(fn ProbeFunc) { m.probeFn = fn }
+
+// SetBrowserResolver задаёт раскрытие browser://-маркеров перед стартом задачи.
+func (m *Manager) SetBrowserResolver(fn func(ctx context.Context, marker string) (string, map[string]string, error)) {
+	m.browserResolve = fn
+}
 
 // ApplySettings rebuilds the global speed limiter.
 func (m *Manager) ApplySettings() {
@@ -360,6 +369,31 @@ func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
 	}
 	defer m.cleanupIfFinal(job)
 	m.setStatus(job, models.StatusProbing, "")
+	// Маркер резолвится браузером прямо перед стартом; раскрытая ссылка живёт
+	// только в памяти задачи — в store остаётся маркер, поэтому повторный
+	// запуск снова резолвится заново.
+	if strings.HasPrefix(job.URL, "browser://") {
+		if m.browserResolve == nil {
+			m.setStatus(job, models.StatusFailed, "браузерный резолв недоступен")
+			return
+		}
+		link, headers, err := m.browserResolve(ctx, job.URL)
+		if err != nil {
+			m.fail(job, err)
+			return
+		}
+		job.URL = link
+		// Движок берёт адрес из Variant.URL — маркер там же, что и в job.URL.
+		job.Variant.URL = link
+		job.Variant.Kind = "hls"
+		if job.Headers == nil {
+			job.Headers = map[string]string{}
+		}
+		for k, v := range headers {
+			job.Headers[k] = v
+		}
+		job.Kind = "hls"
+	}
 	if job.Kind == "" {
 		probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		probe, err := m.ProbeHeadersProxy(probeCtx, job.URL, nil, job.Proxy)

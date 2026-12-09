@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,9 @@ const (
 	loadWait       = 2500 * time.Millisecond
 	antibotWait    = 2600 * time.Millisecond
 	submitWait     = 4 * time.Second
+	playerWait     = 6 * time.Second
+	nudgeWait      = 1500 * time.Millisecond
+	selectWait     = 1500 * time.Millisecond
 	playInterval   = 2 * time.Second
 	playDuration   = 30 * time.Second
 	streamDuration = 45 * time.Second
@@ -42,28 +46,33 @@ func New(dataDir string, browserPath func() string) *Resolver {
 }
 
 // StreamURL открывает страницу сериала в headless-браузере, проходит проверку
-// посетителя, запускает плеер и возвращает первый URL master.m3u8 не с сайта
+// посетителя, выбирает серию в плеере и возвращает URL master.m3u8 не с сайта
 // serialy-novinki.vip.
-func (r *Resolver) StreamURL(ctx context.Context, pageURL string) (string, error) {
+func (r *Resolver) StreamURL(ctx context.Context, pageURL string, season, episode int) (string, error) {
+	if season <= 0 || episode <= 0 {
+		return "", ErrNoEpisode
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if link, ok := r.cacheGet(pageURL); ok {
+	key := cacheKey(pageURL, season, episode)
+	if link, ok := r.cacheGet(key); ok {
 		return link, nil
 	}
 
-	link, err := r.resolve(ctx, pageURL)
+	link, err := r.resolve(ctx, pageURL, season, episode)
 	if err != nil {
 		return "", err
 	}
-	r.cachePut(pageURL, link)
+	r.cachePut(key, link)
 	return link, nil
 }
 
-func (r *Resolver) resolve(ctx context.Context, pageURL string) (string, error) {
+func (r *Resolver) resolve(ctx context.Context, pageURL string, season, episode int) (string, error) {
 	browserPath, err := r.findBrowser()
 	if err != nil {
 		return "", err
@@ -81,7 +90,7 @@ func (r *Resolver) resolve(ctx context.Context, pageURL string) (string, error) 
 	}
 	defer client.close()
 
-	return r.drive(ctx, client, pageURL)
+	return r.drive(ctx, client, pageURL, season, episode)
 }
 
 func (r *Resolver) findBrowser() (string, error) {
@@ -216,32 +225,97 @@ func stopBrowser(cmd *exec.Cmd) {
 	_ = cmd.Wait()
 }
 
+type attachedTarget struct {
+	targetID string
+	kind     string
+	url      string
+}
+
 type sessionSet struct {
-	mu  sync.Mutex
-	ids map[string]bool
+	mu      sync.Mutex
+	targets map[string]attachedTarget
 }
 
 func newSessionSet() *sessionSet {
-	return &sessionSet{ids: make(map[string]bool)}
+	return &sessionSet{targets: make(map[string]attachedTarget)}
 }
 
-func (s *sessionSet) add(id string) {
+func (s *sessionSet) add(id, targetID, kind, targetURL string) {
 	s.mu.Lock()
-	s.ids[id] = true
+	s.targets[id] = attachedTarget{targetID: targetID, kind: kind, url: targetURL}
+	s.mu.Unlock()
+}
+
+// setURL обновляет адрес цели по Target.targetInfoChanged.
+func (s *sessionSet) setURL(targetID, targetURL string) {
+	if targetID == "" || targetURL == "" {
+		return
+	}
+	s.mu.Lock()
+	for id, target := range s.targets {
+		if target.targetID == targetID {
+			target.url = targetURL
+			s.targets[id] = target
+		}
+	}
 	s.mu.Unlock()
 }
 
 func (s *sessionSet) list() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := make([]string, 0, len(s.ids))
-	for id := range s.ids {
+	out := make([]string, 0, len(s.targets))
+	for id := range s.targets {
 		out = append(out, id)
 	}
 	return out
 }
 
-func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string) (string, error) {
+// player возвращает attached-сессию плеера (iframe зеркала) и её URL. Сначала
+// ищутся известные зеркала, затем любой iframe с чужим хостом.
+func (s *sessionSet) player(pageURL string) (string, string) {
+	pageHost := hostOf(pageURL)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	fallbackID, fallbackURL := "", ""
+	for id, target := range s.targets {
+		host := hostOf(target.url)
+		if host == "" || host == pageHost {
+			continue
+		}
+		if isPlayerHost(host) {
+			return id, target.url
+		}
+		if target.kind == "iframe" && fallbackID == "" {
+			fallbackID, fallbackURL = id, target.url
+		}
+	}
+	return fallbackID, fallbackURL
+}
+
+// playerHosts — зеркала плеера Alloha, которые встречались в iframe.
+var playerHosts = []string{"stravers.live", "stloadi.live", "alloha"}
+
+func isPlayerHost(host string) bool {
+	for _, mirror := range playerHosts {
+		if host == mirror || strings.HasSuffix(host, "."+mirror) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostOf(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(parsed.Hostname())
+}
+
+func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string, season, episode int) (string, error) {
 	if err := client.call(ctx, "Page.enable", nil, "", nil); err != nil {
 		return "", err
 	}
@@ -264,6 +338,9 @@ func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string)
 	videoCh := make(chan string, 1)
 	loadCh := make(chan struct{})
 	var loadOnce sync.Once
+	// armed включается после выбора серии: до этого плеер уже мог запросить
+	// поток первой серии, и такие запросы игнорируются.
+	var armed atomic.Bool
 
 	go func() {
 		for {
@@ -278,17 +355,32 @@ func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string)
 					var params struct {
 						SessionID  string `json:"sessionId"`
 						TargetInfo struct {
-							Type string `json:"type"`
-							URL  string `json:"url"`
+							TargetID string `json:"targetId"`
+							Type     string `json:"type"`
+							URL      string `json:"url"`
 						} `json:"targetInfo"`
 					}
 					if json.Unmarshal(event.Params, &params) != nil || params.SessionID == "" {
 						continue
 					}
-					sessions.add(params.SessionID)
+					sessions.add(params.SessionID, params.TargetInfo.TargetID, params.TargetInfo.Type, params.TargetInfo.URL)
 					_ = client.call(ctx, "Network.enable", nil, params.SessionID, nil)
 					_ = client.call(ctx, "Runtime.enable", nil, params.SessionID, nil)
+				case "Target.targetInfoChanged":
+					var params struct {
+						TargetInfo struct {
+							TargetID string `json:"targetId"`
+							URL      string `json:"url"`
+						} `json:"targetInfo"`
+					}
+					if json.Unmarshal(event.Params, &params) != nil {
+						continue
+					}
+					sessions.setURL(params.TargetInfo.TargetID, params.TargetInfo.URL)
 				case "Network.requestWillBeSent":
+					if !armed.Load() {
+						continue
+					}
 					var params struct {
 						Request struct {
 							URL string `json:"url"`
@@ -360,6 +452,56 @@ func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string)
 	playTicker := time.NewTicker(playInterval)
 	defer playTicker.Stop()
 	playDeadline := time.Now().Add(playDuration)
+
+	// Даём плееру в iframe зеркала загрузиться и всё это время подталкиваем play.
+	playerDeadline := time.Now().Add(playerWait)
+	playerSession := ""
+	for time.Now().Before(playerDeadline) {
+		if id, _ := sessions.player(pageURL); id != "" {
+			playerSession = id
+		}
+		for _, sessionID := range sessions.list() {
+			pressPlay(ctx, client, sessionID)
+		}
+		if err := sleep(ctx, 500*time.Millisecond); err != nil {
+			return "", timeoutError(ctx)
+		}
+	}
+	if playerSession == "" {
+		// Плеер мог не выделиться отдельной attached-целью — пробуем саму страницу.
+		playerSession, _ = sessions.player(pageURL)
+	}
+
+	// Нажимаем соседнюю серию, чтобы плеер перезагрузил поток: клик по уже
+	// выбранной серии не вызывает нового запроса.
+	nudge := episode - 1
+	if nudge < 1 {
+		nudge = episode + 1
+	}
+	_ = client.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    selectScript(season, nudge),
+		"returnByValue": true,
+	}, playerSession, nil)
+	if err := sleep(ctx, nudgeWait); err != nil {
+		return "", timeoutError(ctx)
+	}
+
+	// Серия выбрана — с этого момента запоминаем запросы потоков.
+	armed.Store(true)
+	if err := client.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    selectScript(season, episode),
+		"returnByValue": true,
+	}, playerSession, nil); err != nil {
+		return "", err
+	}
+	if err := sleep(ctx, selectWait); err != nil {
+		return "", timeoutError(ctx)
+	}
+	_ = client.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    playScript,
+		"returnByValue": true,
+	}, playerSession, nil)
+
 	watchTimer := time.NewTimer(streamDuration)
 	defer watchTimer.Stop()
 
@@ -384,15 +526,38 @@ func (r *Resolver) drive(ctx context.Context, client *cdpClient, pageURL string)
 				continue
 			}
 			for _, sessionID := range sessions.list() {
-				_ = client.call(ctx, "Runtime.evaluate", map[string]any{
-					"expression":    `(() => { const v=document.querySelector('video'); if(v){v.muted=true; v.play&&v.play(); return 'play';} document.querySelector('.allplay__video-wrapper')?.click(); return 'click'; })()`,
-					"returnByValue": true,
-				}, sessionID, nil)
+				pressPlay(ctx, client, sessionID)
 			}
 		case <-ctx.Done():
 			return "", timeoutError(ctx)
 		}
 	}
+}
+
+const playScript = `(() => { const v=document.querySelector('video'); if(v){v.muted=true; v.play&&v.play(); return 'play';} document.querySelector('.allplay__video-wrapper')?.click(); return 'click'; })()`
+
+func pressPlay(ctx context.Context, client *cdpClient, sessionID string) {
+	_ = client.call(ctx, "Runtime.evaluate", map[string]any{
+		"expression":    playScript,
+		"returnByValue": true,
+	}, sessionID, nil)
+}
+
+func selectScript(season, episode int) string {
+	return fmt.Sprintf(`(() => {
+  const S=%d, E=%d;
+  const s = document.querySelector('[data-select="seasonType1"]');
+  if (s) {
+    const o = s.querySelector('[data-id="' + S + '"]');
+    if (o) { s.click(); o.click(); }
+  }
+  const e = document.querySelector('[data-select="episodeType1"]');
+  if (e) {
+    const o = e.querySelector('[data-id="' + E + '"]');
+    if (o) { e.click(); o.click(); }
+  }
+  return 'selected';
+})()`, season, episode)
 }
 
 func streamKind(rawURL string) string {
