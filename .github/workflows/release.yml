@@ -169,7 +169,8 @@ jobs:
 
       - name: Install build tools
         run: |
-          go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
+          # Без cgo: wails3 CLI иначе линкуется с GTK4/WebKit, которых в Android-джобе нет.
+          CGO_ENABLED=0 go install github.com/wailsapp/wails/v3/cmd/wails3@${{ env.WAILS_VERSION }}
           go install github.com/go-task/task/v3/cmd/task@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
