@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -22,8 +23,30 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-// UserAgent подставляется во все запросы к плееру и CDN.
+// UserAgent подставляется во все запросы к плееру и CDN, если сессия не задала
+// свой.
 const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
+
+var (
+	uaRand = rand.New(rand.NewSource(time.Now().UnixNano()))
+	uaMu   sync.Mutex
+)
+
+// RandomUserAgent выдаёт правдоподобный UA браузера. Alloha ограничивает
+// квоту на пару (IP, UA): 20% плейлиста на клиента, поэтому каждая сессия
+// получает новый UA — официальное приложение тоже генерирует его случайно.
+func RandomUserAgent() string {
+	uaMu.Lock()
+	defer uaMu.Unlock()
+	platforms := []string{
+		"Windows NT 10.0; Win64; x64",
+		"Windows NT 10.0; WOW64",
+		"Macintosh; Intel Mac OS X 10_15_7",
+		"X11; Linux x86_64",
+	}
+	return fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36",
+		platforms[uaRand.Intn(len(platforms))], 126+uaRand.Intn(33))
+}
 
 // borthHash — первая часть подписи Borth: постоянна для этого плеера.
 const borthHash = "aea58f8fc8605903cb44ae60c3516b45476461fb29790468104b026822a7dd53"
@@ -96,7 +119,7 @@ type page struct {
 // открытым и обновляет Accepts-Controls до Stream.Close.
 func (c *Client) Resolve(ctx context.Context, playerURL, referer string, season, episode, maxHeight int) (*Stream, error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 5; attempt++ {
 		stream, err := c.resolveOnce(ctx, playerURL, referer, season, episode, maxHeight)
 		if err == nil {
 			return stream, nil
@@ -107,7 +130,8 @@ func (c *Client) Resolve(ctx context.Context, playerURL, referer string, season,
 }
 
 func (c *Client) resolveOnce(ctx context.Context, playerURL, referer string, season, episode, maxHeight int) (*Stream, error) {
-	p, err := c.page(ctx, playerURL, referer)
+	ua := RandomUserAgent()
+	p, err := c.page(ctx, ua, playerURL, referer)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +140,7 @@ func (c *Client) resolveOnce(ctx context.Context, playerURL, referer string, sea
 		return nil, ErrNoEpisode
 	}
 
-	doc, err := c.video(ctx, p, playerURL, fileID)
+	doc, err := c.video(ctx, ua, p, playerURL, fileID)
 	if err != nil {
 		return nil, err
 	}
@@ -127,31 +151,46 @@ func (c *Client) resolveOnce(ctx context.Context, playerURL, referer string, sea
 
 	origin := "https://" + p.host
 	stream := &Stream{headers: map[string]string{
-		"User-Agent":       UserAgent,
+		"User-Agent":       ua,
 		"Referer":          playerURL,
 		"Origin":           origin,
 		"Accepts-Controls": borthHash,
 	}}
-	auth := doc.PNK
-	if auth == "" {
-		auth = c.bundleAuth(ctx, p)
+	if doc.PNK == "" || doc.PNR == "" {
+		return nil, errors.New("alloha: API не вернул токен CDN")
 	}
-	if auth != "" {
-		stream.headers["Authorizations"] = "Bearer " + auth
+	stream.headers["Authorizations"] = "Bearer " + doc.PNK
+	edge, err := c.edgeHash(ctx, ua, doc.PNR, doc.PNK, origin, strconv.Itoa(pickHeight(doc.HLSSource[0].Quality, maxHeight)), doc.HLSSource[0].AudioID, stream)
+	if err != nil || edge == "" {
+		stream.Close()
+		return nil, errors.New("alloha: websocket без токена")
 	}
-	if doc.PNR != "" && doc.PNK != "" {
-		if edge, err := c.edgeHash(ctx, doc.PNR, doc.PNK, origin, stream); err == nil && edge != "" {
-			stream.setEdge(edge)
+	stream.setEdge(edge)
+	// Берём первое зеркало: каждая лишняя проверка тратит квоту сессии.
+	stream.URL = candidates[0]
+	return stream, nil
+}
+
+// pickHeight выбирает качество не выше maxHeight; плеер объявляет его в сокете,
+// и CDN принимает edge_hash только для объявленного профиля.
+func pickHeight(quality map[string]string, maxHeight int) int {
+	best := 0
+	for q := range quality {
+		h, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(q), "p"))
+		if err != nil {
+			continue
+		}
+		if maxHeight > 0 && h > maxHeight {
+			continue
+		}
+		if h > best {
+			best = h
 		}
 	}
-	for _, link := range candidates {
-		if c.available(ctx, link, stream.Headers()) {
-			stream.URL = link
-			return stream, nil
-		}
+	if best == 0 {
+		best = 480
 	}
-	stream.Close()
-	return nil, errors.New("alloha: поток недоступен")
+	return best
 }
 
 // bundleAuth достаёт Bearer-токен из бандла плеера: он одинаков для всех серий
@@ -189,29 +228,12 @@ func (c *Client) bundleAuth(ctx context.Context, p *page) string {
 }
 
 // available проверяет, что CDN отдаёт плейлист с этими заголовками.
-func (c *Client) available(ctx context.Context, link string, headers map[string]string) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
-	if err != nil {
-		return false
-	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
-	return resp.StatusCode == http.StatusOK
-}
-
-func (c *Client) page(ctx context.Context, playerURL, referer string) (*page, error) {
+func (c *Client) page(ctx context.Context, ua, playerURL, referer string) (*page, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, playerURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", referer)
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -255,6 +277,7 @@ func (p *page) fileID(season, episode int) (int, bool) {
 
 type videoDoc struct {
 	HLSSource []struct {
+		AudioID string            `json:"audioId"`
 		Label   string            `json:"label"`
 		Quality map[string]string `json:"quality"`
 	} `json:"hlsSource"`
@@ -303,8 +326,8 @@ func (d *videoDoc) candidates(maxHeight int) []string {
 	return out
 }
 
-func (c *Client) video(ctx context.Context, p *page, referer string, fileID int) (*videoDoc, error) {
-	c.stat(ctx, p, referer, fileID)
+func (c *Client) video(ctx context.Context, ua string, p *page, referer string, fileID int) (*videoDoc, error) {
+	c.stat(ctx, ua, p, referer, fileID)
 
 	// Порядок полей важен: сервер сверяет тело с подписью Borth.
 	form := "token=" + p.token + "&av1=true&autoplay=0&_ref=" + url.QueryEscape(p.ref) +
@@ -316,7 +339,7 @@ func (c *Client) video(ctx context.Context, p *page, referer string, fileID int)
 	if err != nil {
 		return nil, err
 	}
-	setPlayerHeaders(req, referer, origin)
+	setPlayerHeaders(req, ua, referer, origin)
 	req.Header.Set("Borth", borthHash+"|"+DecodeSeed(p.seed))
 
 	resp, err := c.HTTP.Do(req)
@@ -343,7 +366,7 @@ func (c *Client) video(ctx context.Context, p *page, referer string, fileID int)
 }
 
 // stat повторяет служебный запрос плеера перед выдачей ссылок.
-func (c *Client) stat(ctx context.Context, p *page, referer string, fileID int) {
+func (c *Client) stat(ctx context.Context, ua string, p *page, referer string, fileID int) {
 	kind := "m"
 	if m := movieType.FindStringSubmatch(p.html); len(m) > 1 && m[1] != "" {
 		kind = m[1][:1]
@@ -364,7 +387,7 @@ func (c *Client) stat(ctx context.Context, p *page, referer string, fileID int) 
 	if err != nil {
 		return
 	}
-	setPlayerHeaders(req, referer, origin)
+	setPlayerHeaders(req, ua, referer, origin)
 	if resp, err := c.HTTP.Do(req); err == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 		resp.Body.Close()
@@ -373,8 +396,8 @@ func (c *Client) stat(ctx context.Context, p *page, referer string, fileID int) 
 
 // edgeHash открывает WebSocket, ждёт первый edge_hash и оставляет сокет
 // открытым: дальше он обновляет Accepts-Controls в stream.
-func (c *Client) edgeHash(ctx context.Context, pnr, pnk, origin string, stream *Stream) (string, error) {
-	conn, err := dialWS(ctx, pnr, pnk, origin)
+func (c *Client) edgeHash(ctx context.Context, ua, pnr, pnk, origin, resolution, track string, stream *Stream) (string, error) {
+	conn, err := dialWS(ctx, ua, pnr, pnk, origin, resolution, track)
 	if err != nil {
 		return "", err
 	}
@@ -415,7 +438,7 @@ func (c *Client) edgeHash(ctx context.Context, pnr, pnk, origin string, stream *
 			case <-watchCtx.Done():
 				return
 			case <-ticker.C:
-				if err := sendPlayerEvent(conn, "heartbeat"); err != nil {
+				if err := sendPlayerEvent(conn, "playing", resolution, track); err != nil {
 					return
 				}
 			}
@@ -434,18 +457,18 @@ func (c *Client) edgeHash(ctx context.Context, pnr, pnk, origin string, stream *
 	}
 }
 
-func dialWS(ctx context.Context, pnr, pnk, origin string) (*websocket.Conn, error) {
+func dialWS(ctx context.Context, ua, pnr, pnk, origin, resolution, track string) (*websocket.Conn, error) {
 	dialURL := pnr + "?sid=" + url.QueryEscape(pnk) + "&v=2.1&t=" + strconv.FormatInt(time.Now().UnixMilli(), 10)
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	header := http.Header{}
-	header.Set("User-Agent", UserAgent)
+	header.Set("User-Agent", ua)
 	header.Set("Origin", origin)
 	conn, _, err := dialer.DialContext(ctx, dialURL, header)
 	if err != nil {
 		return nil, fmt.Errorf("alloha: websocket: %w", err)
 	}
-	for _, kind := range []string{"playback_start", "init"} {
-		if err := sendPlayerEvent(conn, kind); err != nil {
+	for _, kind := range []string{"playback_start", "init", "resumed"} {
+		if err := sendPlayerEvent(conn, kind, resolution, track); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("alloha: websocket: %w", err)
 		}
@@ -453,15 +476,15 @@ func dialWS(ctx context.Context, pnr, pnk, origin string) (*websocket.Conn, erro
 	return conn, nil
 }
 
-func sendPlayerEvent(conn *websocket.Conn, kind string) error {
-	msg := fmt.Sprintf(`{"type":%q,"current_time":0,"resolution":"1080","track_id":"1","speed":1,"subtitle":-1,"ts":%d}`,
-		kind, time.Now().UnixMilli())
+func sendPlayerEvent(conn *websocket.Conn, kind, resolution, track string) error {
+	msg := fmt.Sprintf(`{"type":%q,"current_time":0,"resolution":%q,"track_id":%q,"speed":1,"subtitle":-1,"ts":%d}`,
+		kind, resolution, track, time.Now().UnixMilli())
 	return conn.WriteMessage(websocket.TextMessage, []byte(msg))
 }
 
 // setPlayerHeaders добавляет заголовки, без которых API плеера отвечает 404.
-func setPlayerHeaders(req *http.Request, referer, origin string) {
-	req.Header.Set("User-Agent", UserAgent)
+func setPlayerHeaders(req *http.Request, ua, referer, origin string) {
+	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Referer", referer)
 	req.Header.Set("Origin", origin)
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")

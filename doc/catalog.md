@@ -443,36 +443,36 @@ MP4-варианту (1080, если MP4 нет), а при равном кач�
 (`UnavailableError`), смена маршрута не помогает. Многие VK-копии удалены; если источник
 недоступен, загрузчик переходит к другим переводам и источникам серии.
 
-### Alloha/Obrut: почему не качается
+### Alloha
 
-Плеер Alloha (`ollo-as.stravers.live`) выдаёт поток только через свой JS:
+Плеер Alloha (`ollo-as.stravers.live`) отдаёт поток через свой JS, поэтому
+`internal/alloha` повторяет его протокол без браузера:
 
-1. `POST /bnsi/movies/{id}` с заголовком `Borth: <sig>|<base64(nonce|timestamp|sig)>`
-   и телом `token=…&av1=true&autoplay=0&_ref=…&lid=…` возвращает JSON с
-   `hlsSource[].quality.{1080,720,480,360}`. Файл серии берётся из `fileList`
-   на странице плеера.
-2. Запросы потока требуют `Authorizations: Bearer <pnk>` и
-   `Accepts-Controls: <edge_hash>`, плюс `Origin`/`Referer` плеера.
-   `edge_hash` присылает WebSocket (`pnr?sid=<pnk>&v=2.1&t=…`) сообщением
-   `config_update`; после подключения нужно отправить `playback_start` и `init`.
-3. Без `edge_hash` URL-токен принимает ровно 5 запросов, дальше CDN отвечает
-   `403 X-VD: stream_token_invalid`.
+1. GET страницы плеера с `Referer` страницы сериала. Из HTML берутся `token`,
+   `domain`, `loadId`, `fileList` (там id каждой серии) и `meta viewporti`.
+2. Подпись `Borth: <hash>|base64(ключ)`, где ключ — результат трёх перестановок
+   (`decodeBorthSeed`) над `viewporti`; формат ключа `nonce|timestamp|sig`.
+3. `POST /bnsi/movies/{id}` с телом
+   `token=…&av1=true&autoplay=0&_ref=…&lid=…` возвращает
+   `hlsSource[].quality.{1080,720,480,360}`, `pnr` (адрес сокета) и `pnk` (ключ).
+4. WebSocket `pnr?sid=<pnk>&v=2.1&t=…`: клиент шлёт `playback_start`, `init`,
+   `resumed` (с реальными `resolution` и `track_id`) и далее `playing` каждые
+   30 с, сервер отвечает `config_update` с `edge_hash`. `edge_hash` действителен
+   только для объявленного в сокете качества и дорожки.
+5. Запросы к CDN идут с `Authorizations: Bearer <pnk>`, `Accepts-Controls:
+   <edge_hash>`, `Origin`/`Referer` плеера и браузерным UA.
 
-`Borth` реализован в `internal/alloha`: `viewporti` из HTML проходит три
-перестановки (`decodeBorthSeed`), подпись — `<hash>|base64(ключ)`. Пакет умеет
-и `/bnsi`, и WebSocket, и обновление `Accepts-Controls` на каждый запрос
-(`models.Job.HeadersFn`), и вживую скачал серию целиком.
+**Квота.** CDN отдаёт не больше 20% плейлиста на пару «IP + UA» (145 сегментов
+из 725), затем `403 session_blocked`; ожидание и отчёты о прогрессе квоту не
+снимают. Поэтому загрузчик качает порциями: `quota = len(сегментов)/5 - 2`, а
+перед каждой порцией `models.Job.SegmentRefresh` открывает новую сессию —
+новый UA (`alloha.RandomUserAgent`), новая страница/`Borth`/сокет и свежие
+заголовки. Официальное приложение тоже генерирует UA случайно. Проверено на
+живой серии: 725 сегментов, 422 МБ, 4 смены сессии.
 
-**Но в загрузке он выключен.** Сервер различает настоящий браузер и обычный
-HTTP-клиент: на один и тот же запрос браузер получает полный ответ с `pnr/pnk`,
-а Go (в том числе с uTLS и браузерными заголовками) — сокращённый ответ без
-`edge_hash`, и сегменты отдают 403. Без исполнения JS плеера (WebView или
-headless-браузер) это не обходится.
-
-Поэтому `resolveAlloha` работает по старому API и на этих источниках
-возвращает ошибку, а загрузчик переходит к другим переводам и источникам серии.
-Код браузерного резолвера (`internal/browser`) и настройка `browserPath`
-остаются, но в загрузке не используются; `Obrut` отдаёт 403 на прямые запросы.
+`Obrut` по-прежнему отдаёт 403 на прямые запросы. Код браузерного резолвера
+(`internal/browser`) и настройка `browserPath` остаются, но в загрузке не
+используются.
 
 ### Прокси
 

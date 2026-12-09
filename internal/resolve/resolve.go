@@ -298,6 +298,13 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) ([]Media, error) {
 		}
 	}
 	if IsAlloha(req.URL) {
+		if r.alloha != nil && req.Referer != "" && req.Season > 0 && req.Episode > 0 {
+			return []Media{{
+				URL:   alloha.Marker(req.URL, req.Referer, req.Season, req.Episode),
+				Kind:  "alloha",
+				Proxy: req.Proxy,
+			}}, nil
+		}
 		return r.resolveAlloha(ctx, req, req.Proxy)
 	}
 	if IsDirectMedia(req.URL) {

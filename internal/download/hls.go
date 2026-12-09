@@ -497,9 +497,11 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	}
 
 	// Resume: reuse already completed segments when the playlist is unchanged.
+	// Для источников со сменой сессии сравниваем только число сегментов:
+	// ссылки в каждой сессии свои, содержимое по индексу совпадает.
 	dbSegs, _ := m.store.Segments(job.ID)
 	reuse := len(dbSegs) == len(segs)
-	if reuse {
+	if reuse && job.SegmentRefresh == nil {
 		for i := range dbSegs {
 			if dbSegs[i].URL != segs[i].URL {
 				reuse = false
@@ -533,74 +535,132 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	if workers > 16 {
 		workers = 16
 	}
-	doer := m.doerFor(job.RequestHeaders(), job.Proxy)
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var firstErr error
-	jobsCh := make(chan int)
-	worker := func() {
-		defer wg.Done()
-		for i := range jobsCh {
-			if done[i] {
-				continue
+	// Квота: Alloha отдаёт примерно 20% плейлиста на клиента, поэтому качаем
+	// порциями, а между ними открываем новую сессию источника.
+	quota := len(segs)
+	if job.SegmentRefresh != nil {
+		quota = len(segs)/5 - 2
+		if quota < 8 {
+			quota = len(segs)
+		}
+	}
+
+	for start := 0; start < len(segs); start += quota {
+		end := start + quota
+		if end > len(segs) {
+			end = len(segs)
+		}
+
+		if start > 0 && job.SegmentRefresh != nil {
+			masterURL, headers, err := job.SegmentRefresh(workCtx)
+			if err != nil {
+				return nil, fmt.Errorf("новая сессия источника: %w", err)
 			}
-			seg := segs[i]
-			var keyData []byte
-			if seg.Key != nil && strings.EqualFold(seg.Key.Method, "AES-128") {
-				var err error
-				keyData, err = m.fetchKey(workCtx, doer, seg.Key)
+			refreshDoer := m.doerFor(headers, job.Proxy)
+			body, err := fetchHLSBody(workCtx, refreshDoer, masterURL)
+			if err != nil {
+				return nil, fmt.Errorf("манифест новой сессии: %w", err)
+			}
+			pl, err := parseHLS(body, masterURL)
+			if err != nil {
+				return nil, err
+			}
+			playlistURL := masterURL
+			if pl.Master {
+				variant, err := chooseHLSVariant(pl, job.Variant, m.settings().MaxHeight)
+				if err != nil {
+					return nil, err
+				}
+				playlistURL = variant.URL
+				body, err = fetchHLSBody(workCtx, refreshDoer, playlistURL)
+				if err != nil {
+					return nil, err
+				}
+				pl, err = parseHLS(body, playlistURL)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if len(pl.Segments) != len(segs) {
+				return nil, fmt.Errorf("плейлист изменился: %d сегментов вместо %d", len(pl.Segments), len(segs))
+			}
+			for i := range segs {
+				segs[i].URL = pl.Segments[i].URL
+				segs[i].Key = pl.Segments[i].Key
+			}
+			job.Headers = headers
+			job.HeadersFn = nil
+		}
+
+		doer := m.doerFor(job.RequestHeaders(), job.Proxy)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var firstErr error
+		jobsCh := make(chan int)
+		worker := func() {
+			defer wg.Done()
+			for i := range jobsCh {
+				if done[i] {
+					continue
+				}
+				seg := segs[i]
+				var keyData []byte
+				if seg.Key != nil && strings.EqualFold(seg.Key.Method, "AES-128") {
+					var err error
+					keyData, err = m.fetchKey(workCtx, doer, seg.Key)
+					if err != nil {
+						mu.Lock()
+						if firstErr == nil {
+							firstErr = fmt.Errorf("ключ сегмента %d: %w", i, err)
+						}
+						mu.Unlock()
+						cancel()
+						return
+					}
+				}
+				n, err := m.fetchSegment(workCtx, job.RequestHeaders(), job.Proxy, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
+					if keyData == nil {
+						return data, nil
+					}
+					return decryptAES128(data, keyData, segmentIV(seg))
+				}, files[i+offset])
 				if err != nil {
 					mu.Lock()
 					if firstErr == nil {
-						firstErr = fmt.Errorf("ключ сегмента %d: %w", i, err)
+						firstErr = fmt.Errorf("сегмент %d: %w", i, err)
 					}
 					mu.Unlock()
 					cancel()
 					return
 				}
+				c.bytesDone.Add(n)
+				c.segDone.Add(1)
+				_ = m.store.MarkSegment(job.ID, i, "done", n)
 			}
-			n, err := m.fetchSegment(workCtx, job.RequestHeaders(), job.Proxy, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
-				if keyData == nil {
-					return data, nil
-				}
-				return decryptAES128(data, keyData, segmentIV(seg))
-			}, files[i+offset])
-			if err != nil {
-				mu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("сегмент %d: %w", i, err)
-				}
-				mu.Unlock()
-				cancel()
-				return
+		}
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go worker()
+		}
+		for i := start; i < end; i++ {
+			select {
+			case <-workCtx.Done():
+			case jobsCh <- i:
+				continue
 			}
-			c.bytesDone.Add(n)
-			c.segDone.Add(1)
-			_ = m.store.MarkSegment(job.ID, i, "done", n)
+			break
 		}
-	}
-	wg.Add(workers)
-	for w := 0; w < workers; w++ {
-		go worker()
-	}
-	for i := range segs {
-		select {
-		case <-workCtx.Done():
-		case jobsCh <- i:
-			continue
+		close(jobsCh)
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
 		}
-		break
-	}
-	close(jobsCh)
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	return files, nil
 }

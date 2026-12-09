@@ -127,6 +127,21 @@ func New(dataDir, version string) (*App, error) {
 	a.Resolver.SetBrowser(a.Browser)
 	a.Alloha = alloha.New()
 	a.Resolver.SetAlloha(a.Alloha)
+	a.Downloads.SetAllohaResolver(func(ctx context.Context, marker string) (download.AllohaSession, error) {
+		playerURL, referer, season, episode, ok := alloha.ParseMarker(marker)
+		if !ok {
+			return nil, errors.New("некорректная ссылка Alloha")
+		}
+		maxHeight := a.Settings().MaxHeight
+		stream, err := a.Alloha.Resolve(ctx, playerURL, referer, season, episode, maxHeight)
+		if err != nil {
+			return nil, err
+		}
+		return &allohaSession{
+			client: a.Alloha, player: playerURL, referer: referer,
+			season: season, episode: episode, maxHeight: maxHeight, cur: stream,
+		}, nil
+	})
 	a.Downloads.SetBrowserResolver(func(ctx context.Context, marker string) (string, map[string]string, error) {
 		pageURL, playerURL, season, episode, ok := resolve.ParseBrowserMarker(marker)
 		if !ok {
@@ -207,4 +222,40 @@ func (a *App) ScanAsync() error {
 		a.runLibrarySync()
 	}()
 	return nil
+}
+
+// allohaSession — сессия Alloha для менеджера загрузок: держит текущий поток и
+// открывает следующую сессию, когда серия исчерпала квоту 20% плейлиста.
+type allohaSession struct {
+	client    *alloha.Client
+	player    string
+	referer   string
+	season    int
+	episode   int
+	maxHeight int
+
+	mu  sync.Mutex
+	cur *alloha.Stream
+}
+
+func (s *allohaSession) URL() string { return s.cur.URL }
+
+func (s *allohaSession) Headers() map[string]string { return s.cur.Headers() }
+
+func (s *allohaSession) Refresh(ctx context.Context) (string, map[string]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stream, err := s.client.Resolve(ctx, s.player, s.referer, s.season, s.episode, s.maxHeight)
+	if err != nil {
+		return "", nil, err
+	}
+	s.cur.Close()
+	s.cur = stream
+	return stream.URL, stream.Headers(), nil
+}
+
+func (s *allohaSession) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cur.Close()
 }

@@ -51,9 +51,8 @@ type Manager struct {
 	// browserResolve раскрывает browser://-маркер в реальную ссылку перед
 	// стартом задачи (задаётся приложением, см. SetBrowserResolver).
 	browserResolve func(ctx context.Context, marker string) (string, map[string]string, error)
-	// allohaResolve раскрывает alloha://-маркер: ссылку, живые заголовки и
-	// функцию остановки обновления токена.
-	allohaResolve func(ctx context.Context, marker string) (string, func() map[string]string, func(), error)
+	// allohaResolve открывает сессию источника по alloha://-маркеру.
+	allohaResolve func(ctx context.Context, marker string) (AllohaSession, error)
 
 	// OnState is called after every job status change (Android keeps the
 	// foreground service in sync with the queue through it).
@@ -107,8 +106,17 @@ func (m *Manager) SetBrowserResolver(fn func(ctx context.Context, marker string)
 	m.browserResolve = fn
 }
 
+// AllohaSession — сессия источника Alloha: текущая ссылка, заголовки и
+// возможность открыть следующую сессию после исчерпания квоты.
+type AllohaSession interface {
+	URL() string
+	Headers() map[string]string
+	Refresh(ctx context.Context) (string, map[string]string, error)
+	Close()
+}
+
 // SetAllohaResolver задаёт раскрытие alloha://-маркеров перед стартом задачи.
-func (m *Manager) SetAllohaResolver(fn func(ctx context.Context, marker string) (string, func() map[string]string, func(), error)) {
+func (m *Manager) SetAllohaResolver(fn func(ctx context.Context, marker string) (AllohaSession, error)) {
 	m.allohaResolve = fn
 }
 
@@ -385,18 +393,20 @@ func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
 			m.setStatus(job, models.StatusFailed, "резолв Alloha недоступен")
 			return
 		}
-		link, headerFn, stop, err := m.allohaResolve(ctx, job.URL)
+		session, err := m.allohaResolve(ctx, job.URL)
 		if err != nil {
 			m.fail(job, err)
 			return
 		}
-		if stop != nil {
-			defer stop()
-		}
+		defer session.Close()
+		link := session.URL()
 		job.URL = link
 		job.Variant.URL = link
 		job.Variant.Kind = "hls"
-		job.HeadersFn = headerFn
+		job.HeadersFn = session.Headers
+		job.SegmentRefresh = func(ctx context.Context) (string, map[string]string, error) {
+			return session.Refresh(ctx)
+		}
 		job.Kind = "hls"
 	}
 	if strings.HasPrefix(job.URL, "browser://") {

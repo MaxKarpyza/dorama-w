@@ -1,5 +1,7 @@
 package models
 
+import "context"
+
 // Settings are user preferences.
 type Settings struct {
 	Language       string          `json:"language"`
@@ -459,6 +461,10 @@ type Job struct {
 	// HeadersFn отдаёт актуальные заголовки запроса: токен CDN обновляет
 	// WebSocket, поэтому снимок в Headers быстро устаревает.
 	HeadersFn func() map[string]string `json:"-"`
+	// SegmentRefresh открывает новую сессию источника, когда текущая исчерпала
+	// квоту (Alloha отдаёт 20% плейлиста на клиента). Возвращает новый URL
+	// манифеста и его заголовки.
+	SegmentRefresh func(ctx context.Context) (string, map[string]string, error) `json:"-"`
 }
 
 // RequestHeaders возвращает заголовки для текущего запроса.
