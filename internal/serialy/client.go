@@ -15,7 +15,11 @@ import (
 )
 
 const (
-	baseURL        = "https://serialy-novinki.vip"
+	baseURL = "https://serialy-novinki.vip"
+
+	// siteReferer нужен страницам плееров: без него Alloha отвечает 404, Obrut — 403.
+	siteReferer = "https://serialy-novinki.vip/"
+
 	userAgent      = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	verifyPause    = 2500 * time.Millisecond
 	requestTimeout = 30 * time.Second
@@ -96,6 +100,7 @@ func (c *Client) fetch(ctx context.Context, target, rawURL string) ([]byte, erro
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+	req.Header.Set("Referer", siteReferer)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, err

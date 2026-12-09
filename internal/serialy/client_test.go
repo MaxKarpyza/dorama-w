@@ -84,3 +84,21 @@ func TestGetVerifyNeverPasses(t *testing.T) {
 		t.Fatal("expected error for always-verify server, got nil")
 	}
 }
+
+func TestGetSendsSiteReferer(t *testing.T) {
+	var gotReferer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Header.Get("Referer")
+		io.WriteString(w, `<html>ok</html>`)
+	}))
+	defer srv.Close()
+
+	c := New(nil)
+	c.base = srv.URL
+	if _, err := c.Get(context.Background(), "/player/aloha/"); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if gotReferer != siteReferer {
+		t.Fatalf("expected Referer %q, got %q", siteReferer, gotReferer)
+	}
+}
