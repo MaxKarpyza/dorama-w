@@ -93,6 +93,12 @@ try {
                 Copy-Item "bin/doramaw.deb" (Join-Path $dist "doramaw-$version-linux-amd64.deb") -Force
                 Copy-Item "bin/doramaw.rpm" (Join-Path $dist "doramaw-$version-linux-amd64.rpm") -Force
             }
+            # Вернуть окружение хоста: иначе Windows-сборка ниже получит GOOS=linux
+            # и соберёт Linux-бинарник без тега purego.
+            $env:GOOS = $savedEnv["GOOS"]
+            $env:GOARCH = $savedEnv["GOARCH"]
+            $env:CGO_ENABLED = $savedEnv["CGO_ENABLED"]
+            $env:VERSION = $savedEnv["VERSION"]
         }
     }
 
