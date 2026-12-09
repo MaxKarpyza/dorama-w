@@ -65,8 +65,9 @@ Linux не обязательно иметь локально — сборка �
 
 ```
 task build                        # bin/doramaw (нативная сборка на Linux)
-VERSION=0.3.51 GOARCH=amd64 task create:deb
-VERSION=0.3.51 GOARCH=amd64 task create:rpm
+VERSION=0.3.51 GOARCH=amd64 task linux:generate:dotdesktop
+VERSION=0.3.51 GOARCH=amd64 task linux:generate:deb
+VERSION=0.3.51 GOARCH=amd64 task linux:generate:rpm
 ```
 
 Пакеты описывает `build/linux/nfpm/nfpm.yaml`: версия берётся из `VERSION`,
@@ -140,14 +141,14 @@ pwsh -File scripts/build-android.ps1 -SkipFrontend      # не пересоби�
 
 Все сборки — только в `bin/`; портативные данные — `bin/data`.
 
-| Что             | Команда                                | Путь                                     |
-| --------------- | -------------------------------------- | ---------------------------------------- |
-| Windows exe     | `task build`                           | `bin/doramaw.exe`                        |
-| Установщик NSIS | `task package`                         | `bin/doramaw-amd64-installer.exe`        |
-| Android APK     | `pwsh -File scripts/build-android.ps1` | `bin/doramaw.apk`                        |
-| Server          | `task build:server`                    | `bin/doramaw-server.exe`                 |
-| Linux бинарник  | `task build` (на Linux)                | `bin/doramaw`                            |
-| Linux пакеты    | `task create:deb`, `task create:rpm`   | `bin/doramaw_*.deb`, `bin/doramaw-*.rpm` |
+| Что             | Команда                                              | Путь                                 |
+| --------------- | ---------------------------------------------------- | ------------------------------------ |
+| Windows exe     | `task build`                                         | `bin/doramaw.exe`                    |
+| Установщик NSIS | `task package`                                       | `bin/doramaw-amd64-installer.exe`    |
+| Android APK     | `pwsh -File scripts/build-android.ps1`               | `bin/doramaw.apk`                    |
+| Server          | `task build:server`                                  | `bin/doramaw-server.exe`             |
+| Linux бинарник  | `task build` (на Linux)                              | `bin/doramaw`                        |
+| Linux пакеты    | `task linux:generate:deb`, `task linux:generate:rpm` | `bin/doramaw.deb`, `bin/doramaw.rpm` |
 
 В корне репозитория exe/apk не держим.
 

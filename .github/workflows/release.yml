@@ -107,18 +107,20 @@ jobs:
 
       - name: Package deb and rpm
         env:
-          VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '0.0.0-dev' }}
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '0.0.0-dev' }}
           GOARCH: amd64
         run: |
           export VERSION="${VERSION#v}"
-          task create:deb
-          task create:rpm
+          task linux:generate:dotdesktop
+          task linux:generate:deb
+          task linux:generate:rpm
 
       - name: Collect artifacts
         run: |
           mkdir -p dist
           tar -C bin -czf dist/doramaw-linux-amd64.tar.gz doramaw
-          cp bin/*.deb bin/*.rpm dist/ 2>/dev/null || true
+          cp bin/doramaw.deb dist/doramaw-linux-amd64.deb
+          cp bin/doramaw.rpm dist/doramaw-linux-amd64.rpm
           ls -lh dist
 
       - uses: actions/upload-artifact@v4
