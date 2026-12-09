@@ -543,6 +543,7 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 				EpisodeID: src.EpisodeID, ReleaseID: releaseID(req.TitleID),
 				TranslationID: tr.ID, Action: "download",
 				MaxQuality: req.MaxQuality, MaxQualitySet: true,
+				Referer: src.Referer,
 			})
 			if err != nil || len(media) == 0 {
 				msg := "источник недоступен"

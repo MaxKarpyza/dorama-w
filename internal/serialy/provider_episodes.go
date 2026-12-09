@@ -352,6 +352,14 @@ func (p *Provider) Tracks(ctx context.Context, id string) ([]models.Translation,
 	return out, nil
 }
 
+// titlePageURL возвращает адрес страницы сериала на сайте.
+func titlePageURL(id string) string {
+	if id == "" {
+		return ""
+	}
+	return baseURL + "/" + id + "-.html"
+}
+
 // EpisodeTranslationsAt возвращает переводы серии с источниками видео:
 // для каждого перевода источники в порядке плееров cvh → alloha → obrut.
 func (p *Provider) EpisodeTranslationsAt(ctx context.Context, id string, season, episode int) ([]models.Translation, error) {
@@ -381,6 +389,7 @@ func (p *Provider) EpisodeTranslationsAt(ctx context.Context, id string, season,
 				SourceID:     src.id,
 				SourceName:   src.name,
 				URL:          m.URL,
+				Referer:      titlePageURL(id),
 				LinkID:       m.VoiceTag,
 				EpisodeID:    m.FileID,
 				Downloadable: true,

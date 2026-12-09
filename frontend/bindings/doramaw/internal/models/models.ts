@@ -453,6 +453,11 @@ export interface Settings {
     "maxHeight": number;
     "ffmpegPath": string;
     "ffprobePath": string;
+
+    /**
+     * Chrome/Edge для браузерного резолва; пусто — автопоиск
+     */
+    "browserPath": string;
     "libraryFolders": string[] | null;
     "imageCacheMB": number;
     "autoResume": boolean;
@@ -643,6 +648,11 @@ export interface TranslationSource {
     "sourceId": number;
     "sourceName": string;
     "url": string;
+
+    /**
+     * страница тайтла для браузерного резолва
+     */
+    "referer"?: string;
     "linkId": number;
     "episodeId": number;
     "downloadable": boolean;

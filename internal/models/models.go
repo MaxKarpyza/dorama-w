@@ -12,6 +12,7 @@ type Settings struct {
 	MaxHeight      int             `json:"maxHeight"`
 	FFmpegPath     string          `json:"ffmpegPath"`
 	FFprobePath    string          `json:"ffprobePath"`
+	BrowserPath    string          `json:"browserPath"` // Chrome/Edge для браузерного резолва; пусто — автопоиск
 	LibraryFolders []string        `json:"libraryFolders"`
 	ImageCacheMB   int             `json:"imageCacheMB"`
 	AutoResume     bool            `json:"autoResume"`
@@ -201,6 +202,7 @@ type TranslationSource struct {
 	SourceID     int    `json:"sourceId"`
 	SourceName   string `json:"sourceName"`
 	URL          string `json:"url"`
+	Referer      string `json:"referer,omitempty"` // страница тайтла для браузерного резолва
 	LinkID       int    `json:"linkId"`
 	EpisodeID    int    `json:"episodeId"`
 	Downloadable bool   `json:"downloadable"`

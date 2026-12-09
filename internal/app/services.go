@@ -60,6 +60,7 @@ func (s *SettingsService) save(in models.Settings, moving bool) (models.Settings
 	if strings.TrimSpace(in.FFprobePath) == "" {
 		in.FFprobePath = defaultFFprobePath()
 	}
+	in.BrowserPath = strings.TrimSpace(in.BrowserPath)
 	if in.DownloadDir == "" {
 		in.DownloadDir = models.DefaultDownloadDir()
 	}
@@ -136,6 +137,23 @@ func (s *SettingsService) Version() string { return s.app.Version }
 
 func (s *SettingsService) PickFolder(title string) (string, error) {
 	return pickFolder(s.app, title)
+}
+
+// PickBrowser выбирает исполняемый файл Chrome/Edge для браузерного резолва.
+func (s *SettingsService) PickBrowser() (string, error) {
+	if s.app.Wails == nil {
+		return "", errors.New("диалоги недоступны")
+	}
+	path, err := s.app.Wails.Dialog.OpenFile().
+		SetTitle("Выберите Chrome или Edge").
+		CanChooseFiles(true).
+		CanChooseDirectories(false).
+		AddFilter("Исполняемые файлы", "*.exe").
+		PromptForSingleSelection()
+	if err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 func (s *SettingsService) OpenDataDir() error {

@@ -487,6 +487,45 @@ export default function SettingsPage() {
                   onChange={(e) => patch({ ffprobePath: e.target.value })}
                 />
               </div>
+
+              <div className="form-row">
+                <div className="form-row-label">
+                  <b>Браузер для резолва</b>
+                  <span>
+                    Chrome или Edge для источников Alloha/Obrut; пусто —
+                    автопоиск
+                  </span>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    maxWidth: 420,
+                    width: "100%",
+                  }}
+                >
+                  <input
+                    className="input"
+                    value={form.browserPath ?? ""}
+                    onChange={(e) => patch({ browserPath: e.target.value })}
+                    placeholder="Автопоиск"
+                  />
+                  <button
+                    type="button"
+                    className="btn ghost small"
+                    onClick={async () => {
+                      try {
+                        const path = await SettingsApi.PickBrowser();
+                        if (path) patch({ browserPath: path });
+                      } catch (err) {
+                        toast(errorText(err), "error");
+                      }
+                    }}
+                  >
+                    Выбрать…
+                  </button>
+                </div>
+              </div>
             </>
           )}
         </div>

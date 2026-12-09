@@ -12,6 +12,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"doramaw/internal/adrama"
+	"doramaw/internal/browser"
 	"doramaw/internal/catalog"
 	"doramaw/internal/download"
 	"doramaw/internal/library"
@@ -117,6 +118,7 @@ func New(dataDir, version string) (*App, error) {
 	})
 	a.Downloads.OnState = a.syncForeground
 	a.Resolver = resolve.New(a.Catalog.Client(), httpClient)
+	a.Resolver.SetBrowser(browser.New(dataDir, func() string { return a.Settings().BrowserPath }))
 	a.Scanner = &library.Scanner{Store: st, Tools: a.Tools, Emit: func(p models.ScanProgress) {
 		a.emit("scan:progress", p)
 	}}

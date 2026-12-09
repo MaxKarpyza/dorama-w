@@ -46,13 +46,19 @@ type Media struct {
 	Proxy    string            `json:"proxy,omitempty"`
 }
 
+// BrowserResolver получает прямую HLS-ссылку, выполняя JS-плеер в браузере.
+type BrowserResolver interface {
+	StreamURL(ctx context.Context, pageURL string) (string, error)
+}
+
 // ErrNoSources reports that the source cannot be resolved outside a WebView.
 var ErrNoSources = errors.New("resolver: источник требует веб-плеер")
 
 type Resolver struct {
-	api  *adrama.Client
-	http *http.Client
-	ua   string
+	api     *adrama.Client
+	http    *http.Client
+	ua      string
+	browser BrowserResolver
 	// allowPrivate отключает запрет запросов на локальные адреса: он включён
 	// только в тестах, где httptest-сервер живёт на 127.0.0.1.
 	allowPrivate bool
@@ -65,6 +71,9 @@ type Resolver struct {
 func New(api *adrama.Client, hc *http.Client) *Resolver {
 	return &Resolver{api: api, http: hc, ua: defaultUA, clients: map[string]*http.Client{}}
 }
+
+// SetBrowser задаёт резолвер, который умеет доставать поток из JS-плеера.
+func (r *Resolver) SetBrowser(b BrowserResolver) { r.browser = b }
 
 // clientFor returns an HTTP client that goes through the given proxy URL.
 func (r *Resolver) clientFor(proxy string) *http.Client {
@@ -777,6 +786,15 @@ func kindOf(u string) string {
 	default:
 		return "file"
 	}
+}
+
+// allohaOrigin возвращает схему и хост страницы плеера.
+func allohaOrigin(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 func (e *executor) serverStep(ins instruction) (bool, error) {

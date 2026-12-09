@@ -294,7 +294,7 @@
 `subscriptions.go`. Наиболее важные:
 
 - `Settings` — `language`, `includeAdult`, `theme`, `downloadDir`, `maxJobs`,
-  `segmentsPerJob`, `speedLimitKBps`, `maxHeight`, `ffmpegPath`, `ffprobePath`,
+  `segmentsPerJob`, `speedLimitKBps`, `maxHeight`, `ffmpegPath`, `ffprobePath`, `browserPath`,
   `libraryFolders`, `imageCacheMB`, `autoResume`, `catalogFilters`.
 - `Title`, `TitleDetails` (встраивает `Title`), `Page`, `Home`, `Season`, `Episode`,
   `Translation`, `TranslationSource`, `SeasonOverview`, `Person`, `Tag`,
@@ -308,18 +308,19 @@
 
 ### Настройки по умолчанию
 
-| Поле                         | Значение             |
-| ---------------------------- | -------------------- |
-| `language`                   | `ru-RU`              |
-| `includeAdult`               | `true`               |
-| `theme`                      | `dark`               |
-| `maxJobs`                    | 2                    |
-| `segmentsPerJob`             | 6                    |
-| `speedLimitKBps`             | 0 (без лимита)       |
-| `maxHeight`                  | 1080                 |
-| `ffmpegPath` / `ffprobePath` | `ffmpeg` / `ffprobe` |
-| `libraryFolders`             | `[]`                 |
-| `imageCacheMB`               | 512                  |
-| `autoResume`                 | `true`               |
+| Поле                         | Значение                      |
+| ---------------------------- | ----------------------------- |
+| `language`                   | `ru-RU`                       |
+| `includeAdult`               | `true`                        |
+| `theme`                      | `dark`                        |
+| `maxJobs`                    | 2                             |
+| `segmentsPerJob`             | 6                             |
+| `speedLimitKBps`             | 0 (без лимита)                |
+| `maxHeight`                  | 1080                          |
+| `ffmpegPath` / `ffprobePath` | `ffmpeg` / `ffprobe`          |
+| `browserPath`                | пусто (автопоиск Chrome/Edge) |
+| `libraryFolders`             | `[]`                          |
+| `imageCacheMB`               | 512                           |
+| `autoResume`                 | `true`                        |
 
 `GetSettings` восстанавливает `libraryFolders` и `downloadDir`, если они пусты/`nil`.

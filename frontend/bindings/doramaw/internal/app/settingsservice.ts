@@ -33,6 +33,13 @@ export function OpenDataDir(): $CancellablePromise<void> {
     return $Call.ByID(967823999);
 }
 
+/**
+ * PickBrowser выбирает исполняемый файл Chrome/Edge для браузерного резолва.
+ */
+export function PickBrowser(): $CancellablePromise<string> {
+    return $Call.ByID(2473959179);
+}
+
 export function PickFolder(title: string): $CancellablePromise<string> {
     return $Call.ByID(54993617, title);
 }
