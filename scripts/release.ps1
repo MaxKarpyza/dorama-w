@@ -114,6 +114,19 @@ try {
         if (-not $SkipInstaller) {
             Invoke-Step "Windows: установщик NSIS" {
                 if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+                    # NSIS часто установлен, но не прописан в PATH (особенно после choco).
+                    $nsisDirs = @()
+                    if ($env:ProgramFiles) { $nsisDirs += (Join-Path $env:ProgramFiles "NSIS") }
+                    if (${env:ProgramFiles(x86)}) { $nsisDirs += (Join-Path ${env:ProgramFiles(x86)} "NSIS") }
+                    if ($env:LOCALAPPDATA) { $nsisDirs += (Join-Path $env:LOCALAPPDATA "Programs\NSIS") }
+                    foreach ($dir in $nsisDirs) {
+                        if (Test-Path (Join-Path $dir "makensis.exe")) {
+                            $env:PATH = "$dir;$env:PATH"
+                            break
+                        }
+                    }
+                }
+                if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
                     throw "makensis не найден. Установите NSIS (choco install nsis) или запустите с -SkipInstaller."
                 }
                 Invoke-Tool "task" @("package")
