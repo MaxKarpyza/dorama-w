@@ -14,8 +14,8 @@ android {
         applicationId = "ru.doramaw.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 3066
-        versionName = "0.3.66"
+        versionCode = 3067
+        versionName = "0.3.67"
 
         // Configure supported ABIs
         ndk {
@@ -102,6 +102,7 @@ dependencies {
     // Нативный плеер Android (PlayerActivity).
     implementation 'org.videolan.android:libvlc-all:3.7.8'
 }
+
 
 
 

@@ -127,12 +127,17 @@ func (c *Client) resolveOnce(ctx context.Context, playerURL, referer string, sea
 
 	origin := "https://" + p.host
 	stream := &Stream{headers: map[string]string{
-		"User-Agent": UserAgent,
-		"Referer":    playerURL,
-		"Origin":     origin,
+		"User-Agent":       UserAgent,
+		"Referer":          playerURL,
+		"Origin":           origin,
+		"Accepts-Controls": borthHash,
 	}}
-	if doc.PNK != "" {
-		stream.headers["Authorizations"] = "Bearer " + doc.PNK
+	auth := doc.PNK
+	if auth == "" {
+		auth = c.bundleAuth(ctx, p)
+	}
+	if auth != "" {
+		stream.headers["Authorizations"] = "Bearer " + auth
 	}
 	if doc.PNR != "" && doc.PNK != "" {
 		if edge, err := c.edgeHash(ctx, doc.PNR, doc.PNK, origin, stream); err == nil && edge != "" {
@@ -147,6 +152,40 @@ func (c *Client) resolveOnce(ctx context.Context, playerURL, referer string, sea
 	}
 	stream.Close()
 	return nil, errors.New("alloha: поток недоступен")
+}
+
+// bundleAuth достаёт Bearer-токен из бандла плеера: он одинаков для всех серий
+// и нужен, когда API не вернул pnk.
+func (c *Client) bundleAuth(ctx context.Context, p *page) string {
+	src := find(regexp.MustCompile(`<script[^>]+src=["']([^"']*app\.[^"']+)["']`), p.html)
+	if src == "" {
+		return ""
+	}
+	if strings.HasPrefix(src, "/") {
+		src = "https://" + p.host + src
+	} else if !strings.HasPrefix(src, "http") {
+		src = "https://" + p.host + "/" + src
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", UserAgent)
+	req.Header.Set("Referer", "https://"+p.host+"/")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return ""
+	}
+	m := regexp.MustCompile(`['"]([a-zA-Z0-9]{340,420})['"]`).FindSubmatch(body)
+	if len(m) > 1 {
+		return string(m[1])
+	}
+	return ""
 }
 
 // available проверяет, что CDN отдаёт плейлист с этими заголовками.
