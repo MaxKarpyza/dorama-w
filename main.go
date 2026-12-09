@@ -22,7 +22,7 @@ const instanceID = "app.doramaw.desktop"
 //go:embed all:frontend/dist
 var assets embed.FS
 
-var version = "0.3.52"
+var version = "0.3.53"
 
 // Android пересоздаёт активность и вызывает main повторно в том же процессе,
 // поэтому регистрация событий и запуск GUI выполняются один раз на процесс.
@@ -66,7 +66,7 @@ func runGUI() error {
 	var mainWindow *application.WebviewWindow
 	wailsApp := application.New(application.Options{
 		Name:        "DoramaW",
-		Description: "Каталог дорам с загрузками",
+		Description: "Каталог дорам и сериалов с загрузками",
 		Services: []application.Service{
 			application.NewService(app.NewSettingsService(a)),
 			application.NewService(app.NewCatalogService(a)),

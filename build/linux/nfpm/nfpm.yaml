@@ -10,7 +10,7 @@ version: "${VERSION}"
 section: "default"
 priority: "extra"
 maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
-description: "Каталог дорам с загрузками"
+description: "Каталог дорам и сериалов с загрузками"
 vendor: "DoramaW"
 homepage: "https://github.com/MaxKarpyza/dorama-w"
 license: "MIT"

@@ -8,10 +8,10 @@ info:
   companyName: "DoramaW" # The name of the company
   productName: "DoramaW" # The name of the application
   productIdentifier: "app.doramaw.desktop" # The unique product identifier
-  description: "Каталог дорам с загрузками" # The application description
+  description: "Каталог дорам и сериалов с загрузками" # The application description
   copyright: "(c) 2026 DoramaW" # Copyright text
-  comments: "DoramaW 0.3.52" # Comments
-  version: "0.3.52" # The application version
+  comments: "DoramaW 0.3.53" # Comments
+  version: "0.3.53" # The application version
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension
   #                               # If not set and Assets.car exists, defaults to "appicon"
