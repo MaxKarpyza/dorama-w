@@ -603,7 +603,8 @@ func usableSources(list []models.TranslationSource) []models.TranslationSource {
 // byte-range 206) before the job is queued. Some CDNs (VK/OK) reject Range
 // probes with HTTP 400, so a plain GET is tried as a fallback.
 func (a *App) verifyMedia(ctx context.Context, m resolve.Media) error {
-	if m.Kind == "browser" {
+	if m.Kind == "browser" || m.Kind == "alloha" {
+		// Маркер источника: ссылка появится только при старте загрузки.
 		return nil
 	}
 	vctx, cancel := context.WithTimeout(ctx, 12*time.Second)
