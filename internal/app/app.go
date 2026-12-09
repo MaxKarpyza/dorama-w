@@ -14,6 +14,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"doramaw/internal/adrama"
+	"doramaw/internal/alloha"
 	"doramaw/internal/browser"
 	"doramaw/internal/catalog"
 	"doramaw/internal/download"
@@ -34,6 +35,7 @@ type App struct {
 	Scanner   *library.Scanner
 	Resolver  *resolve.Resolver
 	Browser   *browser.Resolver
+	Alloha    *alloha.Client
 
 	DataDir  string
 	CacheDir string
@@ -123,6 +125,8 @@ func New(dataDir, version string) (*App, error) {
 	a.Resolver = resolve.New(a.Catalog.Client(), httpClient)
 	a.Browser = browser.New(dataDir, func() string { return a.Settings().BrowserPath })
 	a.Resolver.SetBrowser(a.Browser)
+	a.Alloha = alloha.New()
+	a.Resolver.SetAlloha(a.Alloha)
 	a.Downloads.SetBrowserResolver(func(ctx context.Context, marker string) (string, map[string]string, error) {
 		pageURL, playerURL, season, episode, ok := resolve.ParseBrowserMarker(marker)
 		if !ok {

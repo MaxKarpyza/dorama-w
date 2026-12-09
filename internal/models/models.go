@@ -455,6 +455,18 @@ type Job struct {
 	OutputPath    string            `json:"outputPath"`
 	CreatedAt     string            `json:"createdAt"`
 	UpdatedAt     string            `json:"updatedAt"`
+
+	// HeadersFn отдаёт актуальные заголовки запроса: токен CDN обновляет
+	// WebSocket, поэтому снимок в Headers быстро устаревает.
+	HeadersFn func() map[string]string `json:"-"`
+}
+
+// RequestHeaders возвращает заголовки для текущего запроса.
+func (j *Job) RequestHeaders() map[string]string {
+	if j.HeadersFn != nil {
+		return j.HeadersFn()
+	}
+	return j.Headers
 }
 
 // ExistingFile reports a download target file that is already on disk.

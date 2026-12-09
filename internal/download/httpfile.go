@@ -39,7 +39,7 @@ func (m *Manager) runFile(ctx context.Context, job *models.Job, c *counters, wor
 // job headers and proxy, honours the speed limit and reports the progress
 // through the counters.
 func (m *Manager) fetchToFile(ctx context.Context, job *models.Job, c *counters, dst, srcURL string) error {
-	doer := m.doerFor(job.Headers, job.Proxy)
+	doer := m.doerFor(job.RequestHeaders(), job.Proxy)
 	if info, err := os.Stat(dst); err == nil && info.Size() > 0 {
 		c.bytesDone.Store(info.Size())
 	}
@@ -49,7 +49,7 @@ func (m *Manager) fetchToFile(ctx context.Context, job *models.Job, c *counters,
 			return err
 		}
 		req.Header.Set("User-Agent", userAgent)
-		for k, v := range job.Headers {
+		for k, v := range job.RequestHeaders() {
 			req.Header.Set(k, v)
 		}
 		current := c.bytesDone.Load()

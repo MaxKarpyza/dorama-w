@@ -356,7 +356,7 @@ func fetchHLSBody(ctx context.Context, doer *httpDoer, rawURL string) (string, e
 // runHLS downloads an HLS VOD playlist into workDir.
 func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, workDir string) (*produced, error) {
 	settings := m.settings()
-	doer := m.doerFor(job.Headers, job.Proxy)
+	doer := m.doerFor(job.RequestHeaders(), job.Proxy)
 	playlistURL := job.Variant.URL
 	if playlistURL == "" {
 		playlistURL = job.URL
@@ -444,7 +444,7 @@ func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, work
 	}
 
 	if subURL != "" {
-		subPath, err := m.downloadSubtitles(ctx, job.Headers, job.Proxy, subURL, filepath.Join(workDir, "subtitles.vtt"))
+		subPath, err := m.downloadSubtitles(ctx, job.RequestHeaders(), job.Proxy, subURL, filepath.Join(workDir, "subtitles.vtt"))
 		if err == nil && subPath != "" {
 			res.SubtitlePath = subPath
 		}
@@ -480,7 +480,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	if segs[0].Map != nil && segs[0].Map.URL != "" {
 		initPath := filepath.Join(dir, "000000-init")
 		if err := withRetry(ctx, 3, func() error {
-			_, err := m.fetchSegment(ctx, job.Headers, job.Proxy, segs[0].Map.URL, segs[0].Map.RangeStart, segs[0].Map.RangeEnd, nil, initPath)
+			_, err := m.fetchSegment(ctx, job.RequestHeaders(), job.Proxy, segs[0].Map.URL, segs[0].Map.RangeStart, segs[0].Map.RangeEnd, nil, initPath)
 			return err
 		}); err != nil {
 			return nil, fmt.Errorf("init-сегмент: %w", err)
@@ -533,7 +533,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	if workers > 16 {
 		workers = 16
 	}
-	doer := m.doerFor(job.Headers, job.Proxy)
+	doer := m.doerFor(job.RequestHeaders(), job.Proxy)
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -562,7 +562,7 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 					return
 				}
 			}
-			n, err := m.fetchSegment(workCtx, job.Headers, job.Proxy, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
+			n, err := m.fetchSegment(workCtx, job.RequestHeaders(), job.Proxy, seg.URL, seg.RangeStart, seg.RangeEnd, func(data []byte) ([]byte, error) {
 				if keyData == nil {
 					return data, nil
 				}

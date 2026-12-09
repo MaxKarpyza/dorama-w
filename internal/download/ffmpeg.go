@@ -37,9 +37,9 @@ func (m *Manager) runFFmpeg(ctx context.Context, job *Job, c *counters, workDir,
 		"-hide_banner", "-nostdin", "-y", "-progress", "pipe:1",
 	}
 	// -headers is an option of the http protocol and breaks a local file input.
-	if !local && len(job.Headers) > 0 {
+	if !local && len(job.RequestHeaders()) > 0 {
 		var hb strings.Builder
-		for k, v := range job.Headers {
+		for k, v := range job.RequestHeaders() {
 			hb.WriteString(k + ": " + v + "\r\n")
 		}
 		args = append(args, "-headers", hb.String())

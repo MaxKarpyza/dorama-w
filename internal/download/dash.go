@@ -384,7 +384,7 @@ func parseDASHSelection(id string) (video, audio string) {
 }
 
 func (m *Manager) runDASH(ctx context.Context, job *models.Job, c *counters, workDir string) (*produced, error) {
-	doer := m.doerFor(job.Headers, job.Proxy)
+	doer := m.doerFor(job.RequestHeaders(), job.Proxy)
 	body, err := doer.fetchString(ctx, job.URL, nil, 32<<20)
 	if err != nil {
 		return nil, fmt.Errorf("MPD: %w", err)
@@ -439,7 +439,7 @@ func (m *Manager) downloadDASHRep(ctx context.Context, job *models.Job, rep dash
 	if rep.InitURL != "" {
 		initPath = filepath.Join(dir, "000000-init")
 		if err := withRetry(ctx, 3, func() error {
-			_, err := m.fetchSegment(ctx, job.Headers, job.Proxy, rep.InitURL, -1, -1, nil, initPath)
+			_, err := m.fetchSegment(ctx, job.RequestHeaders(), job.Proxy, rep.InitURL, -1, -1, nil, initPath)
 			return err
 		}); err != nil {
 			return fmt.Errorf("init: %w", err)
@@ -463,7 +463,7 @@ func (m *Manager) downloadDASHRep(ctx context.Context, job *models.Job, rep dash
 		defer wg.Done()
 		for i := range jobsCh {
 			p := filepath.Join(dir, fmt.Sprintf("%06d", i))
-			n, err := m.fetchSegment(workCtx, job.Headers, job.Proxy, rep.Segments[i].URL, -1, -1, nil, p)
+			n, err := m.fetchSegment(workCtx, job.RequestHeaders(), job.Proxy, rep.Segments[i].URL, -1, -1, nil, p)
 			if err != nil {
 				mu.Lock()
 				if firstErr == nil {

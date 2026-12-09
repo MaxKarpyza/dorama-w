@@ -51,6 +51,9 @@ type Manager struct {
 	// browserResolve раскрывает browser://-маркер в реальную ссылку перед
 	// стартом задачи (задаётся приложением, см. SetBrowserResolver).
 	browserResolve func(ctx context.Context, marker string) (string, map[string]string, error)
+	// allohaResolve раскрывает alloha://-маркер: ссылку, живые заголовки и
+	// функцию остановки обновления токена.
+	allohaResolve func(ctx context.Context, marker string) (string, func() map[string]string, func(), error)
 
 	// OnState is called after every job status change (Android keeps the
 	// foreground service in sync with the queue through it).
@@ -102,6 +105,11 @@ func (m *Manager) SetProbe(fn ProbeFunc) { m.probeFn = fn }
 // SetBrowserResolver задаёт раскрытие browser://-маркеров перед стартом задачи.
 func (m *Manager) SetBrowserResolver(fn func(ctx context.Context, marker string) (string, map[string]string, error)) {
 	m.browserResolve = fn
+}
+
+// SetAllohaResolver задаёт раскрытие alloha://-маркеров перед стартом задачи.
+func (m *Manager) SetAllohaResolver(fn func(ctx context.Context, marker string) (string, func() map[string]string, func(), error)) {
+	m.allohaResolve = fn
 }
 
 // ApplySettings rebuilds the global speed limiter.
@@ -372,6 +380,25 @@ func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
 	// Маркер резолвится браузером прямо перед стартом; раскрытая ссылка живёт
 	// только в памяти задачи — в store остаётся маркер, поэтому повторный
 	// запуск снова резолвится заново.
+	if strings.HasPrefix(job.URL, "alloha://") {
+		if m.allohaResolve == nil {
+			m.setStatus(job, models.StatusFailed, "резолв Alloha недоступен")
+			return
+		}
+		link, headerFn, stop, err := m.allohaResolve(ctx, job.URL)
+		if err != nil {
+			m.fail(job, err)
+			return
+		}
+		if stop != nil {
+			defer stop()
+		}
+		job.URL = link
+		job.Variant.URL = link
+		job.Variant.Kind = "hls"
+		job.HeadersFn = headerFn
+		job.Kind = "hls"
+	}
 	if strings.HasPrefix(job.URL, "browser://") {
 		if m.browserResolve == nil {
 			m.setStatus(job, models.StatusFailed, "браузерный резолв недоступен")

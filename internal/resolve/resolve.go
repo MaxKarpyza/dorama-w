@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"doramaw/internal/adrama"
+	"doramaw/internal/alloha"
 )
 
 // Request identifies one video source to resolve.
@@ -61,6 +62,7 @@ type Resolver struct {
 	http    *http.Client
 	ua      string
 	browser BrowserResolver
+	alloha  AllohaResolver
 	// allowPrivate отключает запрет запросов на локальные адреса: он включён
 	// только в тестах, где httptest-сервер живёт на 127.0.0.1.
 	allowPrivate bool
@@ -76,6 +78,15 @@ func New(api *adrama.Client, hc *http.Client) *Resolver {
 
 // SetBrowser задаёт резолвер, который умеет доставать поток из JS-плеера.
 func (r *Resolver) SetBrowser(b BrowserResolver) { r.browser = b }
+
+// AllohaResolver достаёт ссылку из JS-плеера Alloha по подписи Borth,
+// API /bnsi и WebSocket — без браузера.
+type AllohaResolver interface {
+	Resolve(ctx context.Context, playerURL, referer string, season, episode, maxHeight int) (*alloha.Stream, error)
+}
+
+// SetAlloha подключает резолвер Alloha.
+func (r *Resolver) SetAlloha(a AllohaResolver) { r.alloha = a }
 
 const browserScheme = "browser://"
 
