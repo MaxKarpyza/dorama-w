@@ -8,4 +8,7 @@
     <color name="dorama_splash_bottom">#0B0B0D</color>
     <color name="white">#FFFFFFFF</color>
     <color name="black">#FF000000</color>
+    <!-- Нативный плеер: затемнение панелей поверх видео и фон кнопок. -->
+    <color name="player_scrim">#B3000000</color>
+    <color name="player_button">#33FFFFFF</color>
 </resources>

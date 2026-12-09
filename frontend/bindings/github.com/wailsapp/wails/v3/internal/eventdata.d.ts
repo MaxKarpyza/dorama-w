@@ -15,6 +15,7 @@ declare module "@wailsio/runtime" {
             "download:progress": models$0.DownloadProgress;
             "download:state": models$0.DownloadState;
             "library:changed": models$0.LibraryChanged;
+            "library:sync": models$0.LibrarySyncResult;
             "scan:done": models$0.ScanResult;
             "scan:progress": models$0.ScanProgress;
         }

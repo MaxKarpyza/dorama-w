@@ -8,18 +8,6 @@ import (
 	"doramaw/internal/models"
 )
 
-// Response envelope used by every endpoint.
-type envelope[T any] struct {
-	Success bool `json:"success"`
-	Status  int  `json:"status"`
-	Data    T    `json:"data"`
-	Error   any  `json:"error"`
-	Detail  struct {
-		Code   string `json:"code"`
-		Reason string `json:"reason"`
-	} `json:"detail"`
-}
-
 type Titles struct {
 	Ru string `json:"ru"`
 	En string `json:"en"`
@@ -64,10 +52,6 @@ type PageData struct {
 	Total int            `json:"total"`
 }
 
-type HomeItem struct {
-	ReleaseBrief
-}
-
 type HomeSection struct {
 	ID          string         `json:"id"`
 	Title       string         `json:"title"`
@@ -78,8 +62,6 @@ type HomeSection struct {
 	Total       int            `json:"total"`
 	Items       []ReleaseBrief `json:"items"`
 }
-
-type SearchData PageData
 
 type SeasonEntry struct {
 	ID       int    `json:"id"`
@@ -165,6 +147,10 @@ type ReleaseDetails struct {
 		Media       struct {
 			Posters          []string `json:"posters"`
 			PostersOriginals []string `json:"posters_originals"`
+			// Gallery — кадры релиза (backdrop + stills); *_originals идут
+			// в том же порядке и отличаются только разрешением.
+			Gallery          []string `json:"gallery"`
+			GalleryOriginals []string `json:"gallery_originals"`
 		} `json:"media"`
 		Rating struct {
 			Score float64 `json:"score"`
@@ -275,22 +261,23 @@ func (r ReleaseBrief) Title() models.Title {
 		year = atoi4(r.ReleaseDate)
 	}
 	return models.Title{
-		ID:           fmt.Sprintf("%d", r.ID),
-		Name:         name,
-		OriginalName: r.Titles.En,
-		Overview:     overview,
-		PosterPath:   r.Poster,
-		FirstAirDate: r.ReleaseDate,
-		Status:       statusNames[r.Status],
-		Countries:    r.Countries,
-		Genres:       genres,
-		Adult:        r.Restrict >= 18,
-		VoteAverage:  r.RatingScore,
-		VoteCount:    0,
-		Seasons:      r.Episodes.LastSeason,
-		Episodes:     r.Episodes.Total,
-		Year:         year,
-		Kind:         kindNames[r.Kind],
+		ID:            fmt.Sprintf("%d", r.ID),
+		Name:          name,
+		OriginalName:  r.Titles.En,
+		Overview:      overview,
+		PosterPath:    r.Poster,
+		FirstAirDate:  r.ReleaseDate,
+		Status:        statusNames[r.Status],
+		Countries:     r.Countries,
+		Genres:        genres,
+		Adult:         r.Restrict >= 18,
+		VoteAverage:   r.RatingScore,
+		VoteCount:     0,
+		Seasons:       r.Episodes.LastSeason,
+		Episodes:      r.Episodes.Total,
+		AiredEpisodes: r.Episodes.LastEpisode,
+		Year:          year,
+		Kind:          kindNames[r.Kind],
 	}
 }
 

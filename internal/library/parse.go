@@ -13,6 +13,9 @@ type Parsed struct {
 	Season  int // 0 если не найден
 	Episode int // 0 если не найден
 	Year    int
+
+	// seasonInName: сезон взят из имени файла, а не подставлен по умолчанию.
+	seasonInName bool
 }
 
 var (
@@ -20,9 +23,15 @@ var (
 
 	rxSeasonEpisode = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])s(\d{1,2})[\s._-]*e(?:p)?[\s._-]*(\d{1,3})`)
 	rxNxM           = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(\d{1,2})x(\d{1,3})(?:[^0-9a-z]|$)`)
-	rxEpisode       = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:ep|e)[\s._-]*(\d{1,3})(?:[^0-9a-z]|$)`)
-	rxRuEpisode     = regexp.MustCompile(`(?i)(?:серия|выпуск)[\s._-]*(\d{1,3})`)
-	rxYear          = regexp.MustCompile(`(?:^|[\s(\[.-])((?:19|20)\d{2})(?:[\s)\].,-]|$)`)
+	// rxSxxSerie покрывает каноническое имя загрузки seasons > 1:
+	// «Название - S02 - Серия 07». Без него «S02» остаётся в названии,
+	// а сезон теряется.
+	rxSxxSerie  = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])s(\d{1,2})[\s._-]*(?:серия|выпуск|эпизод|episode)[\s._-]*(\d{1,3})(?:[^0-9a-z]|$)`)
+	rxEpisode   = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:ep|e)[\s._-]*(\d{1,3})(?:[^0-9a-z]|$)`)
+	rxRuEpisode = regexp.MustCompile(`(?i)(?:серия|выпуск)[\s._-]*(\d{1,3})`)
+	rxYear      = regexp.MustCompile(`(?:^|[\s(\[.-])((?:19|20)\d{2})(?:[\s)\].,-]|$)`)
+	// rxSeasonFolder — папка, названная номером сезона: «S01», «Season 2», «Сезон 3».
+	rxSeasonFolder = regexp.MustCompile(`(?i)^(?:(?:s|season|сезон)[\s._-]*(\d{1,2})|(\d{1,2})[\s._-]*(?:season|сезон))$`)
 
 	rxBracket = regexp.MustCompile(`\[[^\]]*\]|\([^)]*\)|\{[^}]*\}`)
 	// rxTagToken matches common release tags that are never part of a title.
@@ -45,6 +54,12 @@ func ParseFilename(name string) Parsed {
 
 	if m, ok := findEpisodeMarker(base); ok {
 		p.Season, p.Episode = m.season, m.episode
+		p.seasonInName = m.season > 0
+		// Имя загрузки первого сезона не содержит маркера сезона
+		// («Название - Серия 07»): серия без сезона означает первый.
+		if p.Season <= 0 {
+			p.Season = 1
+		}
 		if m.start < cut {
 			cut = m.start
 		}
@@ -80,6 +95,11 @@ func findEpisodeMarker(base string) (marker, bool) {
 			return marker{start: m[0], end: m[1], season: season, episode: episode}, true
 		}
 	}
+	if m := rxSxxSerie.FindStringSubmatchIndex(base); m != nil {
+		season, _ := strconv.Atoi(base[m[2]:m[3]])
+		episode, _ := strconv.Atoi(base[m[4]:m[5]])
+		return marker{start: m[0], end: m[1], season: season, episode: episode}, true
+	}
 	for _, rx := range []*regexp.Regexp{rxEpisode, rxRuEpisode} {
 		if m := rx.FindStringSubmatchIndex(base); m != nil {
 			episode, _ := strconv.Atoi(base[m[2]:m[3]])
@@ -88,6 +108,40 @@ func findEpisodeMarker(base string) (marker, bool) {
 	}
 	return marker{}, false
 }
+
+// SeasonFolder возвращает номер сезона из имени папки («S01», «Season 2»,
+// «Сезон 3»); ok = false, если папка названа иначе.
+func SeasonFolder(name string) (int, bool) {
+	m := rxSeasonFolder.FindStringSubmatch(strings.TrimSpace(name))
+	if m == nil {
+		return 0, false
+	}
+	digits := m[1]
+	if digits == "" {
+		digits = m[2]
+	}
+	n, _ := strconv.Atoi(digits)
+	return n, true
+}
+
+// TitleFolder возвращает ближайшую папку-предка файла, которая не является
+// папкой сезона: именно она называет сериал («Show/Сезон 1/серия.mkv» → «Show»).
+func TitleFolder(path string) string {
+	dir := filepath.Dir(path)
+	for {
+		if _, inSeason := SeasonFolder(filepath.Base(dir)); !inSeason {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return dir
+		}
+		dir = parent
+	}
+}
+
+// CleanTitle removes bracketed release tags, separators and known tag words.
+func CleanTitle(s string) string { return cleanTitle(s) }
 
 // cleanTitle removes bracketed release tags, separators and known tag words.
 func cleanTitle(s string) string {

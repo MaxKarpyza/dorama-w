@@ -3,9 +3,10 @@ package adrama
 import (
 	"context"
 	"encoding/json"
-	"net/url"
+	"errors"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,7 +20,36 @@ type Provider struct {
 	mu      sync.Mutex
 	filters *filters
 	at      time.Time
+
+	// releases и searchPage читают по одной странице выдач; тесты подменяют
+	// их фикстурами.
+	releases   func(ctx context.Context, p ListParams) (PageData, error)
+	searchPage func(ctx context.Context, query string, page int) (PageData, error)
+
+	// pages — сырые страницы плотных выдач (см. discoverMerged): каждая
+	// следующая страница перечитывает все предыдущие, поэтому они держатся
+	// в памяти четверть часа (pageMemoTTL).
+	pagesMu sync.Mutex
+	pages   map[string]pageMemo
 }
+
+type pageMemo struct {
+	at   time.Time
+	data PageData
+}
+
+const (
+	// pageMemoTTL держит сырые страницы плотных выдач четверть часа: каждая
+	// следующая страница листинга перечитывает все предыдущие, и при коротком
+	// TTL пользователь, листающий медленнее минуты, каждый раз тянул бы всю
+	// выдачу с первой страницы по сети — подгрузка у конца списка растягивалась
+	// до десятков секунд. Настройка «Обновить» в каталоге вычищает листинги
+	// принудительно, поэтому долгий TTL не мешает свежести.
+	pageMemoTTL   = 15 * time.Minute
+	pageMemoLimit = 600
+	// fetchWorkers caps how many listing requests are in flight at once.
+	fetchWorkers = 4
+)
 
 type filterEntry struct {
 	ID   int    `json:"id"`
@@ -41,7 +71,9 @@ type filters struct {
 	Sorts     []sortEntry   `json:"sort_options"`
 }
 
-func NewProvider(c *Client) *Provider { return &Provider{c: c} }
+func NewProvider(c *Client) *Provider {
+	return &Provider{c: c, releases: c.Releases, searchPage: c.Search}
+}
 
 func (p *Provider) ID() string   { return "adrama" }
 func (p *Provider) Name() string { return "ADrama" }
@@ -100,20 +132,104 @@ func (p *Provider) Home(ctx context.Context) ([]models.HomeSection, error) {
 	return out, nil
 }
 
-func (p *Provider) Search(ctx context.Context, query string, page int) (models.Page, error) {
-	data, err := p.c.Search(ctx, query, page)
+// Search returns one page of the catalog search. With includeAdult off the
+// stream is cut into dense pages after the 18+ titles are dropped, the same
+// way discoverMerged does for listings.
+func (p *Provider) Search(ctx context.Context, query string, page int, includeAdult bool) (models.Page, error) {
+	page = max(page, 1)
+	if includeAdult {
+		data, err := p.searchPage(ctx, query, page)
+		if err != nil {
+			return models.Page{}, err
+		}
+		return toPage(data), nil
+	}
+	return p.searchStream(ctx, query, page, func(it ReleaseBrief) bool { return it.Restrict < 18 })
+}
+
+// searchStream builds one page of search results: raw pages are read starting
+// from the first until the stream passing keep() is long enough for the
+// requested page or the results run out; the page window is cut out of the
+// filtered stream (dense pages — no duplicates and no gaps). The page size is
+// set by the server and is known only from the first page.
+func (p *Provider) searchStream(ctx context.Context, query string, page int, keep func(ReleaseBrief) bool) (models.Page, error) {
+	page = max(page, 1)
+	fetch := func(ctx context.Context, pg int) (PageData, error) {
+		return p.memoPage(ctx, "s|"+query+"|"+strconv.Itoa(pg), func() (PageData, error) { return p.searchPage(ctx, query, pg) })
+	}
+	first, err := fetch(ctx, 1)
 	if err != nil {
 		return models.Page{}, err
 	}
-	return toPage(data), nil
+	// Размер страницы поиска задаёт сервер: он известен только из первой.
+	perPage := max(len(first.Items), 1)
+	rawPages := 0
+	if first.Total > 0 {
+		rawPages = (first.Total + perPage - 1) / perPage
+	}
+	items := append([]ReleaseBrief(nil), first.Items...)
+	kept := 0
+	for _, it := range first.Items {
+		if keep(it) {
+			kept++
+		}
+	}
+	// Сырые страницы читаются, пока отфильтрованного потока не хватит на
+	// запрошенную страницу или не кончится выдача.
+	for next := 2; kept < page*perPage && len(first.Items) > 0; {
+		batch := min(max((page*perPage-kept-1)/perPage+2, 1), fetchWorkers)
+		if rawPages > 0 {
+			batch = min(batch, rawPages-next+1)
+		}
+		if batch <= 0 {
+			break
+		}
+		rest, err := fetchMany(ctx, batch, func(ctx context.Context, i int) (PageData, error) { return fetch(ctx, next+i) })
+		if err != nil {
+			return models.Page{}, err
+		}
+		for _, data := range rest {
+			items = append(items, data.Items...)
+			for _, it := range data.Items {
+				if keep(it) {
+					kept++
+				}
+			}
+		}
+		next += batch
+		if allEmpty(rest) {
+			break
+		}
+	}
+	rawRead := len(items)
+	keptItems := items[:0]
+	for _, it := range items {
+		if keep(it) {
+			keptItems = append(keptItems, it)
+		}
+	}
+	start := min((page-1)*perPage, len(keptItems))
+	end := min(start+perPage, len(keptItems))
+	pages := page
+	if first.Total > 0 {
+		pages = filteredPages(first.Total, rawRead, len(keptItems), perPage, page)
+	} else if end < len(keptItems) {
+		pages = page + 1
+	}
+	return cutPage(keptItems, start, end, models.Page{Page: page, TotalPages: pages, TotalResults: first.Total}), nil
 }
 
 func (p *Provider) Discover(ctx context.Context, q models.DiscoverQuery) (models.Page, error) {
+	if query := strings.TrimSpace(q.Query); query != "" {
+		return p.discoverSearch(ctx, q, query)
+	}
 	f, err := p.filtersCached(ctx)
 	if err != nil {
 		return models.Page{}, err
 	}
-	lp := ListParams{Page: q.Page, PerPage: 30, Sort: q.Sort, Query: q.Query,
+	// Запрос с названием обработан выше: здесь q.Query пустой или пробельный,
+	// поэтому key в ListParams не уходит.
+	lp := ListParams{Page: q.Page, PerPage: 30, Sort: q.Sort,
 		YearFrom: q.YearFrom, YearTo: q.YearTo}
 	if lp.Sort == "" {
 		lp.Sort = "date_updated"
@@ -143,81 +259,384 @@ func (p *Provider) Discover(ctx context.Context, q models.DiscoverQuery) (models
 	for _, id := range q.Tags {
 		lp.Tags = append(lp.Tags, strconv.Itoa(id))
 	}
-	if len(lp.Countries) > 1 {
-		return p.discoverMulti(ctx, lp)
+	if len(lp.Countries) > 1 || !q.IncludeAdult {
+		return p.discoverMerged(ctx, lp, !q.IncludeAdult)
 	}
-	data, err := p.c.Releases(ctx, lp)
+	data, err := p.releases(ctx, lp)
 	if err != nil {
 		return models.Page{}, err
 	}
 	return toPage(data), nil
 }
 
-// discoverMulti merges one request per country: /releases accepts only a
-// single country_id. For sorts the server ranking is reproduced locally, so a
-// merged page N keeps the same global order; for the rest the page is built
-// from each country's own page block.
-func (p *Provider) discoverMulti(ctx context.Context, lp ListParams) (models.Page, error) {
+// discoverSearch builds a catalog listing with a name query. The server's
+// /releases ignores the key parameter — search lives on /releases/search,
+// which accepts only key and page — so the rest of the filters (country,
+// genre, year, kind, 18+) are applied locally to the raw stream and the page
+// is cut out of the filtered stream. Sort does not apply to search: results
+// come in the server's relevance order. Tags (BL) are not present in the
+// listing, so that filter does not apply to search either.
+func (p *Provider) discoverSearch(ctx context.Context, q models.DiscoverQuery, query string) (models.Page, error) {
+	f, err := p.filtersCached(ctx)
+	if err != nil {
+		return models.Page{}, err
+	}
+	return p.searchStream(ctx, query, q.Page, searchKeep(q, f))
+}
+
+// searchKeep builds the predicate of the filters a search answer can check:
+// country and genre by name (genre names in the listing are lowercase, the
+// config's are not, so the comparison folds the case), kind and year by
+// value, 18+ by the restriction. A title with an unknown year is dropped
+// when a year range is set — the range cannot be checked for it.
+func searchKeep(q models.DiscoverQuery, f *filters) func(ReleaseBrief) bool {
+	countries := make(map[string]struct{}, len(q.Countries))
+	for _, c := range q.Countries {
+		countries[strings.ToLower(c)] = struct{}{}
+	}
+	genres := make(map[string]struct{}, len(q.Genres))
+	for _, gid := range q.Genres {
+		for _, g := range f.Genres {
+			if g.ID == gid {
+				genres[strings.ToLower(g.Name)] = struct{}{}
+				break
+			}
+		}
+	}
+	var kind int
+	hasKind := false
+	switch q.Kind {
+	case "movie":
+		kind, hasKind = 0, true
+	case "series":
+		kind, hasKind = 1, true
+	case "miniseries":
+		kind, hasKind = 2, true
+	}
+	hideAdult := !q.IncludeAdult
+	return func(it ReleaseBrief) bool {
+		if hideAdult && it.Restrict >= 18 {
+			return false
+		}
+		if hasKind && it.Kind != kind {
+			return false
+		}
+		if len(countries) > 0 && !intersectFold(it.Countries, countries) {
+			return false
+		}
+		if len(genres) > 0 && !intersectFold(it.Genres, genres) {
+			return false
+		}
+		year := it.Year
+		if year == 0 && len(it.ReleaseDate) >= 4 {
+			year = atoi4(it.ReleaseDate)
+		}
+		if q.YearFrom > 0 && (year == 0 || year < q.YearFrom) {
+			return false
+		}
+		if q.YearTo > 0 && (year == 0 || year > q.YearTo) {
+			return false
+		}
+		return true
+	}
+}
+
+// intersectFold reports whether any of the names is in a set built from
+// lowercased names.
+func intersectFold(names []string, set map[string]struct{}) bool {
+	for _, n := range names {
+		if _, ok := set[strings.ToLower(n)]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// discoverMerged builds one page out of a /releases request per country: the
+// server accepts a single country_id. The requests run in parallel and are
+// merged in the order the countries were selected.
+//
+// For comparable sorts (sortRanking) the server ranking is reproduced locally
+// over pages 1..N, so merged page N keeps the global order. With hideAdult raw
+// pages are read on until the filtered stream is long enough for any sort:
+// 18+ titles are dropped before the page is cut, so pages stay dense — no
+// duplicates and no gaps — at the price of rereading the earlier raw pages
+// (they sit in a one-minute memo). Without either, every country contributes
+// its own page block.
+//
+// The cut is made after duplicates (and, with the filter, hidden releases) are
+// gone, so raw pages are read on until the requested window is actually full:
+// otherwise a title listed under several selected countries would leave the
+// tail pages short.
+func (p *Provider) discoverMerged(ctx context.Context, lp ListParams, hideAdult bool) (models.Page, error) {
 	perPage := max(lp.PerPage, 1)
 	page := max(lp.Page, 1)
+	countries := lp.Countries
+	if len(countries) == 0 {
+		countries = []string{""}
+	}
 	rank, asc := sortRanking(lp.Sort)
+	// Размер merged-страницы — по perPage элементов на каждую страну.
+	size := perPage * len(countries)
+
+	// pages holds the raw pages in stream order: page by page, country by
+	// country; pageNos keeps the page number of each entry.
+	var pages []PageData
+	var pageNos []int
+	load := func(from, to int) error {
+		var jobs []ListParams
+		for pg := from; pg <= to; pg++ {
+			for _, cn := range countries {
+				one := lp
+				one.Page = pg
+				one.Countries = nil
+				if cn != "" {
+					one.Countries = []string{cn}
+				}
+				jobs = append(jobs, one)
+			}
+		}
+		got, err := fetchMany(ctx, len(jobs), func(ctx context.Context, i int) (PageData, error) { return p.fetchPage(ctx, jobs[i], hideAdult) })
+		if err != nil {
+			return err
+		}
+		for i, data := range got {
+			pages = append(pages, data)
+			pageNos = append(pageNos, jobs[i].Page)
+		}
+		return nil
+	}
+	merge := func() []ReleaseBrief {
+		var all []ReleaseBrief
+		for _, data := range pages {
+			all = append(all, data.Items...)
+		}
+		if rank != nil {
+			sort.SliceStable(all, func(i, j int) bool {
+				if asc {
+					return rank(all[i]) < rank(all[j])
+				}
+				return rank(all[i]) > rank(all[j])
+			})
+		}
+		all = dedupeReleases(all)
+		if hideAdult {
+			all = hideAdultReleases(all)
+		}
+		return all
+	}
+
+	ranked := rank != nil || hideAdult
 	var items []ReleaseBrief
-	total := 0
-	pages := 1
-	if rank == nil {
+	if !ranked {
 		// No comparable ranking: keep each country's page block in order.
-		for _, cn := range lp.Countries {
-			one := lp
-			one.Countries = []string{cn}
-			data, err := p.c.Releases(ctx, one)
-			if err != nil {
+		if err := load(page, page); err != nil {
+			return models.Page{}, err
+		}
+		for _, data := range pages {
+			items = append(items, data.Items...)
+		}
+		items = dedupeReleases(items)
+	} else {
+		need := page * size
+		rawPages, next := 0, 1
+		for {
+			batch := min(max(page, 1), fetchWorkers)
+			if hideAdult {
+				// Оценка с запасом: доля 18+ и дублей заранее неизвестна.
+				batch = min(max((page*size-1)/size+2, 1), fetchWorkers)
+			}
+			if rawPages > 0 {
+				batch = min(batch, rawPages-next+1)
+				if batch <= 0 {
+					break
+				}
+			}
+			if err := load(next, next+batch-1); err != nil {
 				return models.Page{}, err
 			}
-			items = append(items, data.Items...)
+			for _, data := range pages {
+				if data.Page == 1 && data.Total > 0 {
+					if n := (data.Total + perPage - 1) / perPage; n > rawPages {
+						rawPages = n
+					}
+				}
+			}
+			next += batch
+			items = merge()
+			if len(items) >= need || rawPages > 0 && next > rawPages ||
+				allEmpty(pages[len(pages)-batch*len(countries):]) {
+				break
+			}
+		}
+	}
+
+	total, rawRead := 0, 0
+	for i, data := range pages {
+		rawRead += len(data.Items)
+		if pageNos[i] == 1 {
 			total += data.Total
-			if n := (data.Total + perPage - 1) / perPage; n > pages {
-				pages = n
+		}
+	}
+	last := 1
+	switch {
+	case hideAdult:
+		last = filteredPages(total, rawRead, len(items), size, page)
+	case ranked:
+		if total > 0 && rawRead >= total {
+			// Прочитана вся выдача: количество уникальных тайтлов точное.
+			last = (len(items) + size - 1) / size
+		} else {
+			last = (total + size - 1) / size
+		}
+	default:
+		for _, data := range pages {
+			if n := (data.Total + perPage - 1) / perPage; n > last {
+				last = n
 			}
 		}
-	} else {
-		// A merged page needs the same global rank window from every country.
-		for pg := 1; pg <= page; pg++ {
-			for _, cn := range lp.Countries {
-				one := lp
-				one.Countries = []string{cn}
-				one.Page = pg
-				data, err := p.c.Releases(ctx, one)
-				if err != nil {
-					return models.Page{}, err
-				}
-				items = append(items, data.Items...)
-				if pg == 1 {
-					total += data.Total
-				}
-			}
-		}
-		pages = (total + perPage - 1) / perPage
-		sort.SliceStable(items, func(i, j int) bool {
-			if asc {
-				return rank(items[i]) < rank(items[j])
-			}
-			return rank(items[i]) > rank(items[j])
-		})
+		last = max((total+size-1)/size, last)
 	}
-	items = dedupeReleases(items)
-	start := (page - 1) * perPage
-	if start > len(items) {
-		start = len(items)
+	start := min((page-1)*size, len(items))
+	end := min(start+size, len(items))
+	// В руках уже есть элементы за границей окна — следующая страница точно есть.
+	if end < len(items) {
+		last = max(last, page+1)
 	}
-	end := min(start+perPage, len(items))
-	out := models.Page{
-		Page: page, TotalPages: max(pages, 1), TotalResults: total,
-		Items: make([]models.Title, 0, end-start),
+	return cutPage(items, start, end, models.Page{Page: page, TotalPages: max(last, 1), TotalResults: total}), nil
+}
+
+// filteredPages estimates how many pages a stream keeps after titles are
+// dropped locally (18+) or counted once (duplicates between countries). The
+// server total counts every release, so the share kept in the loaded window
+// scales it; a stream not read to the end may still have a next page.
+func filteredPages(total, rawRead, kept, size, page int) int {
+	if total <= 0 || rawRead <= 0 || size <= 0 {
+		return max(page, 1)
 	}
+	pages := (total*kept + rawRead*size - 1) / (rawRead * size)
+	if rawRead < total && pages <= page {
+		pages = page + 1
+	}
+	return max(pages, page)
+}
+
+// cutPage converts items[start:end] into a page with a non-nil item list.
+func cutPage(items []ReleaseBrief, start, end int, page models.Page) models.Page {
+	page.Items = make([]models.Title, 0, end-start)
 	for _, it := range items[start:end] {
-		out.Items = append(out.Items, it.Title())
+		page.Items = append(page.Items, it.Title())
 	}
-	return out, nil
+	return page
+}
+
+// hideAdultReleases removes the 18+ releases in place.
+func hideAdultReleases(items []ReleaseBrief) []ReleaseBrief {
+	out := items[:0]
+	for _, it := range items {
+		if it.Restrict < 18 {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func allEmpty(pages []PageData) bool {
+	for _, data := range pages {
+		if len(data.Items) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// fetchPage reads one listing page, through the memo when it is in use.
+func (p *Provider) fetchPage(ctx context.Context, lp ListParams, memo bool) (PageData, error) {
+	if !memo {
+		return p.releases(ctx, lp)
+	}
+	key := "r|" + strings.Join(lp.Countries, ",") + "|" + lp.values().Encode()
+	return p.memoPage(ctx, key, func() (PageData, error) { return p.releases(ctx, lp) })
+}
+
+// memoPage returns a page from the short in-memory memo or loads it with load.
+func (p *Provider) memoPage(ctx context.Context, key string, load func() (PageData, error)) (PageData, error) {
+	now := time.Now()
+	p.pagesMu.Lock()
+	if e, ok := p.pages[key]; ok && now.Sub(e.at) < pageMemoTTL {
+		p.pagesMu.Unlock()
+		return e.data, nil
+	}
+	p.pagesMu.Unlock()
+	data, err := load()
+	if err != nil {
+		return PageData{}, err
+	}
+	p.pagesMu.Lock()
+	if len(p.pages) >= pageMemoLimit {
+		for k, e := range p.pages {
+			if now.Sub(e.at) >= pageMemoTTL {
+				delete(p.pages, k)
+			}
+		}
+		if len(p.pages) >= pageMemoLimit {
+			p.pages = nil
+		}
+	}
+	if p.pages == nil {
+		p.pages = map[string]pageMemo{}
+	}
+	p.pages[key] = pageMemo{at: now, data: data}
+	p.pagesMu.Unlock()
+	return data, nil
+}
+
+// fetchMany runs fetch for n jobs concurrently, at most fetchWorkers at a time,
+// and returns the results in job order. The first error cancels the rest.
+func fetchMany(ctx context.Context, n int, fetch func(ctx context.Context, i int) (PageData, error)) ([]PageData, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out := make([]PageData, n)
+	errs := make([]error, n)
+	sem := make(chan struct{}, fetchWorkers)
+	var wg sync.WaitGroup
+	var fail sync.Once
+	for i := 0; i < n; i++ {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			// Ошибка уже есть у другого запроса: остаток не запускается.
+			errs[i] = ctx.Err()
+			continue
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			out[i], errs[i] = fetch(ctx, i)
+			if errs[i] != nil {
+				fail.Do(cancel)
+			}
+		}(i)
+	}
+	wg.Wait()
+	// Отмены — следствие первой ошибки: возвращается именно она.
+	var first, cause error
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		if first == nil {
+			first = err
+		}
+		if cause == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			cause = err
+		}
+	}
+	if cause != nil {
+		return nil, cause
+	}
+	return out, first
 }
 
 // sortRanking maps a sort id into a comparable rank. nil means the server
@@ -297,6 +716,19 @@ func (p *Provider) Title(ctx context.Context, providerID string) (*models.TitleD
 	}
 	if rel.Details.Description != nil {
 		d.Overview = *rel.Details.Description
+	}
+	// Кадры релиза: сервер отдаёт галерею (backdrop + stills) отдельно от
+	// постера. Первый backdrop годится для широкой шапки карточки.
+	d.Gallery = rel.Details.Media.Gallery
+	d.GalleryLarge = rel.Details.Media.GalleryOriginals
+	for _, shot := range d.Gallery {
+		if strings.Contains(shot, "/backdrop/") {
+			d.BackdropPath = shot
+			break
+		}
+	}
+	if d.BackdropPath == "" && len(d.Gallery) > 0 {
+		d.BackdropPath = d.Gallery[0]
 	}
 	d.ContentRating = ""
 	d.Runtime = rel.Summary.Runtime
@@ -580,7 +1012,8 @@ func (p *Provider) ReleaseSources(ctx context.Context, providerID string) ([]mod
 	return out, nil
 }
 
-func (p *Provider) EpisodeTranslations(ctx context.Context, episodeID int) ([]models.Translation, error) {	tr, err := p.c.EpisodeTranslations(ctx, episodeID)
+func (p *Provider) EpisodeTranslations(ctx context.Context, episodeID int) ([]models.Translation, error) {
+	tr, err := p.c.EpisodeTranslations(ctx, episodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -627,15 +1060,6 @@ func deref(s *string) string {
 	}
 	return *s
 }
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
-var _ = url.Values{}
 
 // scheduleFrom builds the flat episode air-date list. The dedicated
 // details.schedule is preferred; per-episode release dates serve as fallback.

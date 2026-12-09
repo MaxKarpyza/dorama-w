@@ -3,6 +3,7 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,16 +59,6 @@ func TestTitlesLibraryAndProgress(t *testing.T) {
 		t.Fatalf("find = %+v", found)
 	}
 
-	entry, err := s.SetStatus("tmdb:1", "watching")
-	if err != nil || entry == nil || entry.Status != "watching" {
-		t.Fatalf("set status: %v %+v", err, entry)
-	}
-	if _, err := s.SetRating("tmdb:1", 9); err != nil {
-		t.Fatal(err)
-	}
-	if fav, _ := s.ToggleFavorite("tmdb:1"); fav == nil || !fav.Favorite {
-		t.Fatal("favorite toggle failed")
-	}
 	if err := s.MarkEpisode("tmdb:1", 1, 1, true); err != nil {
 		t.Fatal(err)
 	}
@@ -199,6 +190,86 @@ func TestSubscriptions(t *testing.T) {
 	}
 }
 
+func TestCachePurgeInvalidatesPrefix(t *testing.T) {
+	s := openTest(t)
+	put := func(key string) {
+		t.Helper()
+		if err := s.CachePut(key, []byte(key), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const home = "1.0/5:adrama:home:aaa"
+	put(home)
+	put("1.0/5:adrama:home2:bbb") // соседний префикс: не должен попасть под пурж
+	put("1.0/5:adrama:search:ccc")
+
+	keys, err := s.CachePurge("1.0/5:adrama:home:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || keys[0] != home {
+		t.Fatalf("purged keys = %v, want [%s]", keys, home)
+	}
+	if body, ok := s.CacheGet(home); ok {
+		t.Fatalf("stale value after purge: %q", body)
+	}
+	if _, ok := s.CacheGet("1.0/5:adrama:home2:bbb"); !ok {
+		t.Fatal("purge hit a neighbour prefix")
+	}
+	if _, ok := s.CacheGet("1.0/5:adrama:search:ccc"); !ok {
+		t.Fatal("purge hit another kind")
+	}
+}
+
+func TestCachePurgeExceptDropsOtherGenerations(t *testing.T) {
+	s := openTest(t)
+	put := func(key string) {
+		t.Helper()
+		if err := s.CachePut(key, []byte(key), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("1.0/5:adrama:home:old")
+	put("1.0/5:adrama:title:old")
+	put("2.0/5:adrama:home:new")
+
+	keys, err := s.CachePurgeExcept("2.0/5:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("purged keys = %v, want 2 old keys", keys)
+	}
+	if _, ok := s.CacheGet("1.0/5:adrama:home:old"); ok {
+		t.Fatal("old generation survived the cleanup")
+	}
+	if _, ok := s.CacheGet("2.0/5:adrama:home:new"); !ok {
+		t.Fatal("current generation was purged")
+	}
+}
+
+func TestCachePurgeAll(t *testing.T) {
+	s := openTest(t)
+	if err := s.CachePut("1.0/5:adrama:home:a", []byte("a"), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CachePut("1.0/5:adrama:title:b", []byte("b"), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := s.CachePurge("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("purged keys = %v, want 2", keys)
+	}
+	for _, key := range []string{"1.0/5:adrama:home:a", "1.0/5:adrama:title:b"} {
+		if _, ok := s.CacheGet(key); ok {
+			t.Fatalf("stale value after full purge: %s", key)
+		}
+	}
+}
+
 func TestSetLocalFilePathKeepsUnixMtime(t *testing.T) {
 	s := openTest(t)
 	dir := t.TempDir()
@@ -257,6 +328,11 @@ func TestMigrateV5RepairsTextMtime(t *testing.T) {
 		"2026-12-03T10:25:31.586", id); err != nil {
 		t.Fatal(err)
 	}
+	// A fresh database is created at V5: step it back to V4, as a real database
+	// written by the old code would be.
+	if _, err := s.DB().Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatal(err)
+	}
 	s.Close()
 
 	s2, err := Open(dbPath)
@@ -278,5 +354,262 @@ func TestMigrateV5RepairsTextMtime(t *testing.T) {
 	// The row must be readable now (the reported failure).
 	if _, err := s2.LocalFile(id); err != nil {
 		t.Fatalf("LocalFile after migration: %v", err)
+	}
+}
+
+func TestSaveSubscriptionKeepsPollState(t *testing.T) {
+	s := openTest(t)
+	sub := models.Subscription{TitleID: "adrama:1", TitleName: "Тест", Season: 1, Enabled: true, LastEpisode: 12,
+		LastCheckAt: "2026-12-01T10:00:00.000", LastError: "старая ошибка"}
+	if err := s.SaveSubscription(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSubscriptionCheck("adrama:1", "2026-12-03T10:00:00.000", 12, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Редактирование из UI: та же подписка, MaxQuality изменён, поллер не трогал.
+	edit := models.Subscription{TitleID: "adrama:1", TitleName: "Тест", Season: 1, Enabled: true, MaxQuality: 1080}
+	if err := s.SaveSubscription(edit); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Subscription("adrama:1")
+	if err != nil || got == nil {
+		t.Fatalf("subscription: %v", err)
+	}
+	if got.MaxQuality != 1080 {
+		t.Fatalf("max quality = %d, want 1080", got.MaxQuality)
+	}
+	if got.LastEpisode != 12 || got.LastCheckAt != "2026-12-03T10:00:00.000" || got.LastError != "" {
+		t.Fatalf("poll state overwritten: %+v", got)
+	}
+}
+
+func upsertTestFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "S01E01.mkv")
+	if err := os.WriteFile(path, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Скан и завершение загрузки индексируют один путь одновременно: оба должны
+// пройти, а строка остаётся одна.
+func TestUpsertLocalFileConcurrent(t *testing.T) {
+	s := openTest(t)
+	path := upsertTestFile(t)
+	const workers = 16
+	ids := make([]int64, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ids[i], errs[i] = s.UpsertLocalFile(models.LocalFile{Path: path})
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < workers; i++ {
+		if errs[i] != nil {
+			t.Fatalf("worker %d: %v", i, errs[i])
+		}
+		if ids[i] != ids[0] {
+			t.Fatalf("worker %d got id %d, want %d", i, ids[i], ids[0])
+		}
+	}
+	files, err := s.LocalFiles()
+	if err != nil || len(files) != 1 || files[0].ID != ids[0] {
+		t.Fatalf("files = %+v err=%v", files, err)
+	}
+}
+
+func TestUpsertLocalFileRowContents(t *testing.T) {
+	s := openTest(t)
+	path := upsertTestFile(t)
+
+	// Новый файл с тайтлом — сразу помечен как скачанный.
+	id, err := s.UpsertLocalFile(models.LocalFile{Path: path, TitleID: "tmdb:1", Season: 1, Episode: 2, VCodec: "hevc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matchedBy, createdAt string
+	if err := s.DB().QueryRow(`SELECT matched_by, created_at FROM local_files WHERE id=?`, id).
+		Scan(&matchedBy, &createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if matchedBy != "download" {
+		t.Fatalf("matched_by = %q, want download", matchedBy)
+	}
+
+	// Повторный выз обновляет метаданные и привязку, но не источник и дату.
+	if err := s.AttachLocalFile(id, "tmdb:1", 1, 2, "manual"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := s.UpsertLocalFile(models.LocalFile{Path: path, TitleID: "tmdb:9", Season: 2, Episode: 5, DurationMs: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != id {
+		t.Fatalf("id = %d, want %d", again, id)
+	}
+	f, err := s.LocalFile(id)
+	if err != nil || f == nil {
+		t.Fatalf("file: %v", err)
+	}
+	var matched2, created2 string
+	if err := s.DB().QueryRow(`SELECT matched_by, created_at FROM local_files WHERE id=?`, id).
+		Scan(&matched2, &created2); err != nil {
+		t.Fatal(err)
+	}
+	if f.TitleID != "tmdb:9" || f.Season != 2 || f.Episode != 5 || f.DurationMs != 1400 || f.VCodec != "" {
+		t.Fatalf("updated row = %+v", f)
+	}
+	if matched2 != "manual" || created2 != createdAt {
+		t.Fatalf("matched_by/created_at changed: %q %q -> %q %q", matchedBy, createdAt, matched2, created2)
+	}
+}
+
+func TestFindTitlesByNameCyrillicCase(t *testing.T) {
+	s := openTest(t)
+	for _, title := range []models.Title{
+		{ID: "tmdb:1", Provider: "tmdb", Name: "Милая Обманщица", OriginalName: "My Lovely Liar"},
+		{ID: "tmdb:2", Provider: "tmdb", Name: "Лунный чай", OriginalName: "달빛 차"},
+	} {
+		if err := s.UpsertTitle(title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Имя из имени файла: нижний регистр, разделители вместо пробелов.
+	found, err := s.FindTitlesByName("милая обманщица", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0].ID != "tmdb:1" {
+		t.Fatalf("found = %+v", found)
+	}
+	found, err = s.FindTitlesByName("МИЛАЯ-ОБМАНЩИЦА", 10)
+	if err != nil || len(found) != 1 || found[0].ID != "tmdb:1" {
+		t.Fatalf("found = %+v err=%v", found, err)
+	}
+	// Оригинальное имя ищется так же, пустой запрос ничего не возвращает.
+	if found, _ = s.FindTitlesByName("MY LOVELY", 10); len(found) != 1 || found[0].ID != "tmdb:1" {
+		t.Fatalf("original name search = %+v", found)
+	}
+	if found, _ = s.FindTitlesByName("лунный", 10); len(found) != 1 || found[0].ID != "tmdb:2" {
+		t.Fatalf("ascii-like cyrillic = %+v", found)
+	}
+	if found, _ = s.FindTitlesByName("   ", 10); len(found) != 0 {
+		t.Fatalf("blank query = %+v", found)
+	}
+	if found, _ = s.FindTitlesByName("обманщица", 10); len(found) != 1 {
+		t.Fatalf("substring = %+v", found)
+	}
+}
+
+// Второй DELETE падает на триггере: без транзакции сегменты уже ушли бы.
+func TestDeleteJobAtomic(t *testing.T) {
+	s := openTest(t)
+	job := models.Job{ID: "job-tx", URL: "https://example.com/a.m3u8", Kind: "hls", Status: models.StatusQueued}
+	if err := s.CreateJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceSegments("job-tx", []Segment{{Index: 0, URL: "https://example.com/0.ts"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`CREATE TRIGGER block_job_delete BEFORE DELETE ON download_jobs
+		BEGIN SELECT RAISE(ABORT, 'blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteJob("job-tx"); err == nil {
+		t.Fatal("DeleteJob should fail on the trigger")
+	}
+	if segs, err := s.Segments("job-tx"); err != nil || len(segs) != 1 {
+		t.Fatalf("segments lost: %+v err=%v", segs, err)
+	}
+	if got, _ := s.Job("job-tx"); got == nil {
+		t.Fatal("job should stay")
+	}
+	if _, err := s.DB().Exec(`DROP TRIGGER block_job_delete`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteJob("job-tx"); err != nil {
+		t.Fatal(err)
+	}
+	if segs, _ := s.Segments("job-tx"); len(segs) != 0 {
+		t.Fatalf("segments left: %+v", segs)
+	}
+	if got, _ := s.Job("job-tx"); got != nil {
+		t.Fatal("job should be deleted")
+	}
+}
+
+func TestFreshDatabaseAtV7(t *testing.T) {
+	s := openTest(t)
+	var version int
+	if err := s.DB().QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 7 {
+		t.Fatalf("fresh user_version = %d, want 7", version)
+	}
+}
+
+func TestLocalFileProgressAndResumeOrder(t *testing.T) {
+	s := openTest(t)
+	path := filepath.Join(t.TempDir(), "S01E01.mp4")
+	if err := os.WriteFile(path, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.UpsertLocalFile(models.LocalFile{
+		Path: path, TitleID: "tmdb:9", Season: 1, Episode: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPosition("tmdb:9", 1, 1, 5000, 60000); err != nil {
+		t.Fatal(err)
+	}
+	f, err := s.LocalFile(id)
+	if err != nil || f == nil {
+		t.Fatalf("local file: %v", err)
+	}
+	if f.Watched || f.PositionMs != 5000 || f.ProgressUpdatedAt == "" {
+		t.Fatalf("progress not joined: %+v", f)
+	}
+	if err := s.MarkEpisode("tmdb:9", 1, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ = s.LocalFile(id); !f.Watched {
+		t.Fatal("watched flag not joined")
+	}
+
+	// Resume follows the most recently updated episode, not the highest number.
+	if err := s.SetPosition("tmdb:9", 1, 5, 7000, 60000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec(`UPDATE episode_progress SET progress_updated_at='2999-01-01T00:00:00.000'
+		WHERE title_id='tmdb:9' AND season=1 AND episode=1`); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.GetProgress("tmdb:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LastEpisode != 1 || p.PositionMs != 5000 {
+		t.Fatalf("resume = S%dE%d @%d, want S1E1 @5000", p.LastSeason, p.LastEpisode, p.PositionMs)
+	}
+
+	if err := s.ResetProgress("tmdb:9"); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ = s.LocalFile(id); f.Watched || f.PositionMs != 0 || f.ProgressUpdatedAt != "" {
+		t.Fatalf("history not reset: %+v", f)
+	}
+	if err := s.SetPosition("tmdb:9", 1, 1, 1234, 60000); err != nil {
+		t.Fatal(err)
+	}
+	if f, _ = s.LocalFile(id); f.PositionMs != 1234 || f.ProgressUpdatedAt == "" {
+		t.Fatalf("new history not recorded after reset: %+v", f)
 	}
 }

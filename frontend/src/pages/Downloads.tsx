@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import type {
   DownloadProgress,
   DownloadState,
@@ -35,6 +35,183 @@ function estimatedTotal(
   return Math.round((bytesDone / segmentsDone) * segmentsTotal);
 }
 
+// Строка задачи вынесена в memo-компонент: событие download:progress
+// приходит десятки раз в секунду, и перерисовываться должна только та
+// строка, чей прогресс изменился, а не вся страница.
+const JobRow = memo(function JobRow({
+  job,
+  p,
+  toast,
+  act,
+}: {
+  job: Job;
+  p?: DownloadProgress;
+  toast: (text: string, kind?: "info" | "ok" | "error") => void;
+  act: (fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  // Свежее событие о прогрессе вместо значения из хранилища,
+  // чтобы размер и скорость обновлялись без задержки.
+  const bytesDone = p?.bytesDone ?? job.bytesDone;
+  const bytesTotal = p?.bytesTotal ?? job.bytesTotal;
+  const segmentsDone = p?.segmentsDone ?? job.segmentsDone;
+  const segmentsTotal = p?.segmentsTotal ?? job.segmentsTotal;
+  const speed = p?.speedBps ?? job.speedBps;
+  const estimated =
+    bytesTotal > 0 ? 0 : estimatedTotal(bytesDone, segmentsDone, segmentsTotal);
+  const total = bytesTotal > 0 ? bytesTotal : estimated;
+  const isActive = ACTIVE.has(job.status) || job.status === "paused";
+  const percent = p?.percent ?? (total > 0 ? (bytesDone / total) * 100 : 0);
+  const statusClass =
+    job.status === "downloading" || job.status === "muxing"
+      ? "downloading"
+      : job.status;
+  return (
+    <div className="job">
+      <div style={{ minWidth: 0 }}>
+        <div className="job-title">
+          <span className={`status-dot ${statusClass}`} />
+          {job.label || job.titleName || job.url}
+          {job.titleId ? (
+            <span className="badge">
+              {job.season > 0
+                ? `S${String(job.season).padStart(2, "0")}E${String(job.episode).padStart(2, "0")}`
+                : "тайтл"}
+            </span>
+          ) : null}
+        </div>
+        <div className="job-meta">
+          <span>{JOB_LABELS[job.status] ?? job.status}</span>
+          <span>{job.kind}</span>
+          {isActive || bytesDone > 0 ? (
+            <span
+              title={
+                bytesTotal > 0
+                  ? "Загружено / размер файла"
+                  : estimated > 0
+                    ? "Загружено / расчётный размер (средний размер сегмента × всего сегментов)"
+                    : "Загружено"
+              }
+            >
+              {formatBytes(bytesDone)}
+              {total > 0 ? (
+                <>
+                  {" / "}
+                  {bytesTotal > 0 ? "" : "≈"}
+                  {formatBytes(total)}
+                </>
+              ) : null}
+            </span>
+          ) : null}
+          {isActive ? (
+            <span>{speed > 0 ? formatSpeed(speed) : "0 КБ/с"}</span>
+          ) : null}
+          {p?.etaSec ? <span>осталось {formatEta(p.etaSec)}</span> : null}
+          {segmentsTotal > 0 ? (
+            <span>
+              сегменты {segmentsDone}/{segmentsTotal}
+            </span>
+          ) : null}
+        </div>
+        {job.error ? (
+          <div className="job-meta" style={{ color: "var(--danger)" }}>
+            {job.error}
+          </div>
+        ) : null}
+        {isActive ? (
+          <div className="bar">
+            <span
+              style={{
+                width: `${Math.min(100, Math.max(0, percent))}%`,
+              }}
+            />
+          </div>
+        ) : null}
+        {job.outputPath ? (
+          <div
+            className="job-meta"
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {job.outputPath}
+          </div>
+        ) : null}
+      </div>
+      <div className="job-actions">
+        {ACTIVE.has(job.status) ? (
+          <button
+            className="btn icon small"
+            title="Пауза"
+            onClick={() => act(() => Downloads.Pause(job.id))}
+          >
+            <Icon name="pause" size={14} />
+          </button>
+        ) : null}
+        {job.status === "paused" || job.status === "failed" ? (
+          <button
+            className="btn icon small"
+            title="Продолжить"
+            onClick={() => act(() => Downloads.Resume(job.id))}
+          >
+            <Icon name="play" size={14} />
+          </button>
+        ) : null}
+        {job.status === "done" ? (
+          isAndroid() ? (
+            job.outputPath ? (
+              <button
+                className="btn icon small"
+                title="Внешний плеер"
+                onClick={async () => {
+                  try {
+                    await playExternal(null, job.outputPath);
+                  } catch (err) {
+                    toast(errorText(err), "error");
+                  }
+                }}
+              >
+                <Icon name="play" size={14} />
+              </button>
+            ) : null
+          ) : (
+            <button
+              className="btn icon small"
+              title="Показать в папке"
+              onClick={() => act(() => Downloads.Reveal(job.id))}
+            >
+              <Icon name="external" size={14} />
+            </button>
+          )
+        ) : null}
+        {ACTIVE.has(job.status) ? (
+          <button
+            className="btn icon small danger"
+            title="Отменить"
+            onClick={() => act(() => Downloads.Cancel(job.id))}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        ) : null}
+        <button
+          className="btn icon small danger"
+          title="Удалить"
+          onClick={() => {
+            if (
+              !window.confirm("Удалить задачу? Готовый файл тоже будет удалён.")
+            )
+              return;
+            act(() => Downloads.Remove(job.id, true));
+          }}
+        >
+          <Icon name="trash" size={14} />
+        </button>
+      </div>
+    </div>
+  );
+});
+
 export default function DownloadsPage({
   toast,
 }: {
@@ -49,7 +226,7 @@ export default function DownloadsPage({
   const [addOpen, setAddOpen] = useState(false);
   const [subs, setSubs] = useState<Subscription[]>([]);
 
-  const load = async () => {
+  const load = useCallback(async () => {
     try {
       const list = await Downloads.Jobs();
       setJobs(list ?? []);
@@ -57,7 +234,7 @@ export default function DownloadsPage({
     } catch (err) {
       setError(errorText(err));
     }
-  };
+  }, []);
 
   const loadSubs = async () => {
     try {
@@ -70,26 +247,29 @@ export default function DownloadsPage({
   useEffect(() => {
     load();
     loadSubs();
-  }, [bump]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bump, load]);
 
   useEffect(() => {
     const offProgress = on<DownloadProgress>("download:progress", (p) => {
       setProgress((prev) => ({ ...prev, [p.id]: p }));
     });
     const offState = on<DownloadState>("download:state", (s) => {
+      // Незнакомая задача: список нужно перечитать. Запрос запускаем вне
+      // state-updater'а — он должен оставаться чистым.
+      let missed = false;
       setJobs((prev) => {
         if (!prev) return prev;
-        let found = false;
-        const next = prev.map((job) => {
-          if (job.id !== s.id) return job;
-          found = true;
-          return { ...job, status: s.status, error: s.error };
-        });
-        if (!found) {
-          load();
-        }
-        return next;
+        if (prev.some((job) => job.id === s.id))
+          return prev.map((job) =>
+            job.id === s.id
+              ? { ...job, status: s.status, error: s.error }
+              : job,
+          );
+        missed = true;
+        return prev;
       });
+      if (missed) load();
       if (s.status === "done") {
         toast("Загрузка завершена", "ok");
         load();
@@ -109,14 +289,31 @@ export default function DownloadsPage({
     [jobs],
   );
 
-  const act = async (fn: () => Promise<unknown>) => {
-    try {
-      await fn();
-      await load();
-    } catch (err) {
-      toast(errorText(err), "error");
-    }
-  };
+  // Кнопка-переключатель: пока есть активные загрузки — «Остановить все»,
+  // когда их нет, но есть остановленные — «Запустить все».
+  const activeCount = useMemo(
+    () => (jobs ?? []).filter((j) => ACTIVE.has(j.status)).length,
+    [jobs],
+  );
+  const resumableCount = useMemo(
+    () =>
+      (jobs ?? []).filter(
+        (j) => j.status === "paused" || j.status === "failed",
+      ).length,
+    [jobs],
+  );
+
+  const act = useCallback(
+    async (fn: () => Promise<unknown>) => {
+      try {
+        await fn();
+        await load();
+      } catch (err) {
+        toast(errorText(err), "error");
+      }
+    },
+    [load, toast],
+  );
 
   if (jobs === null && !error)
     return (
@@ -130,6 +327,23 @@ export default function DownloadsPage({
       <div className="page-head">
         <h1 className="page-title">Загрузки</h1>
         <div className="inline">
+          {activeCount > 0 ? (
+            <button
+              className="btn"
+              title="Остановить все активные загрузки"
+              onClick={() => act(() => Downloads.PauseAll())}
+            >
+              <Icon name="pause" size={15} /> Остановить все
+            </button>
+          ) : resumableCount > 0 ? (
+            <button
+              className="btn"
+              title="Запустить все остановленные загрузки"
+              onClick={() => act(() => Downloads.ResumeAll())}
+            >
+              <Icon name="play" size={15} /> Запустить все
+            </button>
+          ) : null}
           {clearableCount > 0 && (
             <button
               className="btn danger"
@@ -239,185 +453,15 @@ export default function DownloadsPage({
         />
       ) : (
         <div>
-          {(jobs ?? []).map((job) => {
-            const p = progress[job.id];
-            // Свежее событие о прогрессе вместо значения из хранилища,
-            // чтобы размер и скорость обновлялись без задержки.
-            const bytesDone = p?.bytesDone ?? job.bytesDone;
-            const bytesTotal = p?.bytesTotal ?? job.bytesTotal;
-            const segmentsDone = p?.segmentsDone ?? job.segmentsDone;
-            const segmentsTotal = p?.segmentsTotal ?? job.segmentsTotal;
-            const speed = p?.speedBps ?? job.speedBps;
-            const estimated =
-              bytesTotal > 0
-                ? 0
-                : estimatedTotal(bytesDone, segmentsDone, segmentsTotal);
-            const total = bytesTotal > 0 ? bytesTotal : estimated;
-            const isActive = ACTIVE.has(job.status) || job.status === "paused";
-            const percent =
-              p?.percent ??
-              (total > 0 ? (bytesDone / total) * 100 : 0);
-            const statusClass =
-              job.status === "downloading" || job.status === "muxing"
-                ? "downloading"
-                : job.status;
-            return (
-              <div className="job" key={job.id}>
-                <div style={{ minWidth: 0 }}>
-                  <div className="job-title">
-                    <span className={`status-dot ${statusClass}`} />
-                    {job.label || job.titleName || job.url}
-                    {job.titleId ? (
-                      <span className="badge">
-                        {job.season > 0
-                          ? `S${String(job.season).padStart(2, "0")}E${String(job.episode).padStart(2, "0")}`
-                          : "тайтл"}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="job-meta">
-                    <span>{JOB_LABELS[job.status] ?? job.status}</span>
-                    <span>{job.kind}</span>
-                    {isActive || bytesDone > 0 ? (
-                      <span
-                        title={
-                          bytesTotal > 0
-                            ? "Загружено / размер файла"
-                            : estimated > 0
-                              ? "Загружено / расчётный размер (средний размер сегмента × всего сегментов)"
-                              : "Загружено"
-                        }
-                      >
-                        {formatBytes(bytesDone)}
-                        {total > 0 ? (
-                          <>
-                            {" / "}
-                            {bytesTotal > 0 ? "" : "≈"}
-                            {formatBytes(total)}
-                          </>
-                        ) : null}
-                      </span>
-                    ) : null}
-                    {isActive ? (
-                      <span>
-                        {speed > 0 ? formatSpeed(speed) : "0 КБ/с"}
-                      </span>
-                    ) : null}
-                    {p?.etaSec ? (
-                      <span>осталось {formatEta(p.etaSec)}</span>
-                    ) : null}
-                    {segmentsTotal > 0 ? (
-                      <span>
-                        сегменты {segmentsDone}/{segmentsTotal}
-                      </span>
-                    ) : null}
-                  </div>
-                  {job.error ? (
-                    <div
-                      className="job-meta"
-                      style={{ color: "var(--danger)" }}
-                    >
-                      {job.error}
-                    </div>
-                  ) : null}
-                  {ACTIVE.has(job.status) || job.status === "paused" ? (
-                    <div
-                      className={`bar${job.status === "done" ? " done" : job.status === "failed" ? " fail" : ""}`}
-                    >
-                      <span
-                        style={{
-                          width: `${Math.min(100, Math.max(0, percent))}%`,
-                        }}
-                      />
-                    </div>
-                  ) : null}
-                  {job.outputPath ? (
-                    <div
-                      className="job-meta"
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {job.outputPath}
-                    </div>
-                  ) : null}
-                </div>
-                <div className="job-actions">
-                  {ACTIVE.has(job.status) ? (
-                    <button
-                      className="btn icon small"
-                      title="Пауза"
-                      onClick={() => act(() => Downloads.Pause(job.id))}
-                    >
-                      <Icon name="pause" size={14} />
-                    </button>
-                  ) : null}
-                  {job.status === "paused" || job.status === "failed" ? (
-                    <button
-                      className="btn icon small"
-                      title="Продолжить"
-                      onClick={() => act(() => Downloads.Resume(job.id))}
-                    >
-                      <Icon name="play" size={14} />
-                    </button>
-                  ) : null}
-                  {job.status === "done" ? (
-                    isAndroid() ? (
-                      job.outputPath ? (
-                        <button
-                          className="btn icon small"
-                          title="Внешний плеер"
-                          onClick={async () => {
-                            try {
-                              await playExternal(null, job.outputPath);
-                            } catch (err) {
-                              toast(errorText(err), "error");
-                            }
-                          }}
-                        >
-                          <Icon name="play" size={14} />
-                        </button>
-                      ) : null
-                    ) : (
-                      <button
-                        className="btn icon small"
-                        title="Показать в папке"
-                        onClick={() => act(() => Downloads.Reveal(job.id))}
-                      >
-                        <Icon name="external" size={14} />
-                      </button>
-                    )
-                  ) : null}
-                  {ACTIVE.has(job.status) ? (
-                    <button
-                      className="btn icon small danger"
-                      title="Отменить"
-                      onClick={() => act(() => Downloads.Cancel(job.id))}
-                    >
-                      <Icon name="close" size={14} />
-                    </button>
-                  ) : null}
-                  <button
-                    className="btn icon small danger"
-                    title="Удалить"
-                    onClick={() => {
-                      if (
-                        !window.confirm(
-                          "Удалить задачу? Готовый файл тоже будет удалён.",
-                        )
-                      )
-                        return;
-                      act(() => Downloads.Remove(job.id, true));
-                    }}
-                  >
-                    <Icon name="trash" size={14} />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+          {(jobs ?? []).map((job) => (
+            <JobRow
+              key={job.id}
+              job={job}
+              p={progress[job.id]}
+              toast={toast}
+              act={act}
+            />
+          ))}
         </div>
       )}
 

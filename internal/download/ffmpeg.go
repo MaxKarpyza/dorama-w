@@ -102,7 +102,7 @@ func (m *Manager) runFFmpeg(ctx context.Context, job *Job, c *counters, workDir,
 	if lastTimeUs > 0 {
 		c.bytesTotal.Store(max64(c.bytesTotal.Load(), c.bytesDone.Load()))
 	}
-	return &produced{VideoPath: out, DurationMs: lastTimeUs / 1000}, nil
+	return &produced{VideoPath: out, Progressive: true, DurationMs: lastTimeUs / 1000}, nil
 }
 
 type limitedBuffer struct {

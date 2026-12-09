@@ -56,7 +56,6 @@ func TestLiveResolve(t *testing.T) {
 	if !ok {
 		t.Fatal("ни один источник не разрешился")
 	}
-	t.Fatal("ни один источник не разрешился")
 }
 
 func atoi(s string) int {

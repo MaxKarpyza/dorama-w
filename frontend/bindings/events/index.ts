@@ -24,6 +24,11 @@ export const DownloadState = "download:state";
 export const LibraryChanged = "library:changed";
 
 /**
+ * Name of the custom event "library:sync".
+ */
+export const LibrarySync = "library:sync";
+
+/**
  * Name of the custom event "scan:done".
  */
 export const ScanDone = "scan:done";

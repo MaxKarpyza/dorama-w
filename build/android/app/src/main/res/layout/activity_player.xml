@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Встроенный плеер: карточка-диалог поверх приложения, видео 16:9. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/player_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/player_dialog_bg"
+    android:keepScreenOn="true"
+    android:orientation="vertical">
+
+    <!-- Шапка: название серии и закрытие. -->
+    <LinearLayout
+        android:id="@+id/top_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="6dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="6dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/btn_back"
+            style="@style/PlayerControl"
+            android:layout_height="40dp"
+            android:contentDescription="@string/player_desc_back"
+            android:text="@string/player_close" />
+
+        <TextView
+            android:id="@+id/txt_title"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="8dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="@color/white"
+            android:textSize="15sp" />
+    </LinearLayout>
+
+    <!-- Видео: высота задаётся в PlayerActivity по ширине окна (16:9). -->
+    <FrameLayout
+        android:id="@+id/video_box"
+        android:layout_width="match_parent"
+        android:layout_height="180dp"
+        android:background="@color/black">
+
+        <org.videolan.libvlc.util.VLCVideoLayout
+            android:id="@+id/video_layout"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+    </FrameLayout>
+
+    <!-- Низ: время, перемотка и кнопки. -->
+    <LinearLayout
+        android:id="@+id/bottom_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="8dp"
+        android:paddingTop="6dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="8dp">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/txt_time"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:minWidth="104dp"
+                android:textColor="@color/white"
+                android:textSize="12sp" />
+
+            <SeekBar
+                android:id="@+id/seek"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/btn_prev"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_prev"
+                android:text="@string/player_prev" />
+
+            <TextView
+                android:id="@+id/btn_play"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_play"
+                android:text="@string/player_pause" />
+
+            <TextView
+                android:id="@+id/btn_next"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_next"
+                android:text="@string/player_next" />
+
+            <TextView
+                android:id="@+id/btn_speed"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_speed"
+                android:text="@string/player_speed" />
+
+            <TextView
+                android:id="@+id/btn_sub"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_sub"
+                android:text="@string/player_sub" />
+
+            <TextView
+                android:id="@+id/btn_audio"
+                style="@style/PlayerControl"
+                android:contentDescription="@string/player_desc_audio"
+                android:text="@string/player_audio" />
+        </LinearLayout>
+    </LinearLayout>
+
+</LinearLayout>

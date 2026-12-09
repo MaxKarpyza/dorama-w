@@ -36,6 +36,8 @@ type App struct {
 	Version  string
 
 	Wails *application.App
+	// MainWindow — главное окно: нужно дочернему окну встроенного плеера (HWND).
+	MainWindow *application.WebviewWindow
 
 	mu       sync.RWMutex
 	settings models.Settings
@@ -44,13 +46,17 @@ type App struct {
 	fgMu     sync.Mutex
 	fgActive bool
 
-	scanning sync.Mutex
+	scanning  sync.Mutex
+	libSyncMu sync.Mutex // фоновая синхронизация библиотеки с каталогом
 
 	subOnce   sync.Once
 	subCancel context.CancelFunc
 	subCtx    context.Context
 	subWg     sync.WaitGroup
 	subMu     sync.Mutex
+
+	batchMu     sync.Mutex
+	batchActive map[string]bool // titles with a DownloadEpisodes batch in flight
 
 	proxyMu        sync.Mutex
 	proxyByHost    map[string]string
@@ -59,6 +65,7 @@ type App struct {
 	httpByProxy    map[string]*http.Client
 	proxies        []adrama.VideoProxy
 	proxiesAt      time.Time
+	proxiesErrAt   time.Time // последний отказ сервера прокси, повтора 2 минуты нет
 }
 
 func New(dataDir, version string) (*App, error) {
@@ -94,17 +101,11 @@ func New(dataDir, version string) (*App, error) {
 		ForceAttemptHTTP2:     true,
 	}}
 
-	a.Catalog = catalog.NewService(st, a.Settings, httpClient, dataDir, filepath.Join(a.CacheDir, "images"))
-	// Метаданные лежат в кэше до суток, а разбор ответов сервера между
-	// сборками меняется: при смене версии или схемы разбора кэш сбрасываем,
-	// иначе битые данные (пустые карточки, потерянные поля) висят до
-	// истечения срока.
-	marker := version + "/" + catalog.CacheSchema
-	if st.CacheVersion() != marker {
-		a.Catalog.ClearCache()
-		_ = st.SetCacheVersion(marker)
-	}
-	a.Tools = &media.Tools{FFmpeg: a.settings.FFmpegPath, FFprobe: a.settings.FFprobePath}
+	// Версия и схема разбора входят в префикс ключей кэша: после обновления
+	// старые ответы не находятся, а NewService вычищает их из таблицы.
+	a.Catalog = catalog.NewService(st, a.Settings, httpClient, dataDir, filepath.Join(a.CacheDir, "images"), version)
+	a.Tools = &media.Tools{}
+	a.Tools.SetPaths(a.settings.FFmpegPath, a.settings.FFprobePath)
 	a.Downloads = download.NewManager(st, a.Settings, a.emit)
 	a.Downloads.SetProbe(func(ctx context.Context, path string) (download.FileInfo, error) {
 		info, err := a.Tools.Probe(ctx, path)
@@ -123,6 +124,7 @@ func New(dataDir, version string) (*App, error) {
 }
 
 func (a *App) Close() {
+	a.stopSubscriptions()
 	a.Downloads.Stop()
 	a.Store.Close()
 	logfile.Close()
@@ -145,8 +147,7 @@ func (a *App) SetSettings(s models.Settings) {
 	a.mu.Lock()
 	a.settings = s
 	a.mu.Unlock()
-	a.Tools.FFmpeg = s.FFmpegPath
-	a.Tools.FFprobe = s.FFprobePath
+	a.Tools.SetPaths(s.FFmpegPath, s.FFprobePath)
 	a.Downloads.ApplySettings()
 }
 
@@ -172,6 +173,9 @@ func (a *App) ScanAsync() error {
 		}
 		logfile.Infof("scan: added=%d updated=%d unmatched=%d", result.Added, result.Updated, result.Unmatched)
 		a.emit("scan:done", result)
+		// Сторонние сериалы ищутся в каталоге после скана: нечёткое
+		// совпадение ≥ порога, проверка серий, привязка файлов.
+		a.runLibrarySync()
 	}()
 	return nil
 }

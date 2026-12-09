@@ -189,7 +189,9 @@ func (m *Manager) ffmpegPath() string {
 }
 
 func (m *Manager) Start(ctx context.Context) {
+	m.mu.Lock()
 	m.ctx = ctx
+	m.mu.Unlock()
 	m.ApplySettings()
 	go func() {
 		m.CleanupStaleTemp()
@@ -223,10 +225,6 @@ func (m *Manager) Stop() {
 	for _, j := range jobs {
 		_ = m.store.SetJobStatus(j.ID, models.StatusPaused, "")
 	}
-}
-
-func (m *Manager) ProbeURL(ctx context.Context, rawURL string) (*models.ProbeResult, error) {
-	return m.Probe(ctx, rawURL)
 }
 
 func (m *Manager) Add(req models.AddDownload) (*models.Job, error) {
@@ -286,14 +284,21 @@ func (m *Manager) dispatch(id string) {
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	ctx, cancel := context.WithCancel(baseCtx)
+	r := &runner{c: &counters{}, cancel: cancel}
+	// The runner is registered under the lock: a repeated Resume for the same
+	// job must not start a second copy that would delete the first one's entry.
+	m.mu.Lock()
+	if _, running := m.runners[id]; running {
+		cancel()
+		m.mu.Unlock()
+		return
+	}
+	m.runners[id] = r
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		ctx, cancel := context.WithCancel(baseCtx)
-		r := &runner{c: &counters{}, cancel: cancel}
-		m.mu.Lock()
-		m.runners[id] = r
-		m.mu.Unlock()
 		defer func() {
 			cancel()
 			m.mu.Lock()
@@ -324,9 +329,12 @@ func (m *Manager) acquire(ctx context.Context) bool {
 		if maxJobs < 1 {
 			maxJobs = 1
 		}
-		if int(m.active.Load()) < maxJobs {
-			m.active.Add(1)
-			return true
+		// Compare and increment in one step, otherwise two runners can pass
+		// the check together and push the count above MaxJobs.
+		for n := m.active.Load(); n < int32(maxJobs); n = m.active.Load() {
+			if m.active.CompareAndSwap(n, n+1) {
+				return true
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -356,6 +364,10 @@ func (m *Manager) runJob(ctx context.Context, id string, r *runner) {
 		probeCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		probe, err := m.ProbeHeadersProxy(probeCtx, job.URL, nil, job.Proxy)
 		cancel()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			// The source did not answer in time; this is not a user pause.
+			err = &sourceTimeoutError{Err: err}
+		}
 		if err != nil {
 			m.fail(job, err)
 			return
@@ -504,7 +516,14 @@ func (m *Manager) handleFailure(job *models.Job, err error) {
 	m.mu.Lock()
 	wasCancelled := m.cancelled[job.ID]
 	m.mu.Unlock()
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	// Only a cancelled context means a pause (user, app stop). An expired
+	// deadline of a source probe is a failure with its own message.
+	var timeout *sourceTimeoutError
+	if errors.As(err, &timeout) {
+		m.fail(job, err)
+		return
+	}
+	if errors.Is(err, context.Canceled) {
 		if wasCancelled {
 			m.setStatus(job, models.StatusCancelled, "")
 			m.cleanup(job.ID)
@@ -593,6 +612,7 @@ func (m *Manager) Remove(id string, deleteFile bool) error {
 		r.cancel()
 	}
 	m.mu.Unlock()
+	m.waitRunnerGone(id)
 	if deleteFile && job.OutputPath != "" {
 		_ = os.Remove(job.OutputPath)
 		if f, err := m.store.LocalFileByPath(job.OutputPath); err == nil && f != nil {
@@ -621,16 +641,32 @@ func (m *Manager) Clear() error {
 	return nil
 }
 
+// waitRunnerGone blocks until the job's runner has exited, so it cannot write
+// segment rows or temp files after the job is deleted from the store. A runner
+// that refuses to stop is abandoned after runnerStopTimeout.
+func (m *Manager) waitRunnerGone(id string) {
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		m.mu.Lock()
+		_, running := m.runners[id]
+		m.mu.Unlock()
+		if !running || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func (m *Manager) cleanup(id string) {
 	dir := filepath.Join(m.settings().DownloadDir, ".tmp", id)
 	_ = os.RemoveAll(dir)
 }
 
-func (m *Manager) TempDirFor(id string) string {
-	return filepath.Join(m.settings().DownloadDir, ".tmp", id)
+func (m *Manager) String() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return fmt.Sprintf("download.Manager(runners=%d)", len(m.runners))
 }
-
-func (m *Manager) String() string { return fmt.Sprintf("download.Manager(runners=%d)", len(m.runners)) }
 
 // PauseAllAndWait pauses every unfinished job and waits until all runners
 // have stopped, so files in the download dir are no longer written to.
@@ -648,6 +684,40 @@ func (m *Manager) PauseAllAndWait() {
 		_ = m.store.SetJobStatus(j.ID, models.StatusPaused, "")
 		m.emitState(j.ID, models.StatusPaused, "")
 	}
+}
+
+// PauseAll pauses every unfinished job: each runner is cancelled and queued
+// or probing jobs switch to the paused status right away. Running jobs switch
+// to paused by themselves once their runner notices the cancellation.
+func (m *Manager) PauseAll() error {
+	jobs, err := m.store.UnfinishedJobs()
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		if err := m.Pause(job.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResumeAll resumes every paused or failed job. Concurrency is still limited
+// by MaxJobs: extra jobs wait in the queue for a free slot.
+func (m *Manager) ResumeAll() error {
+	jobs, err := m.store.Jobs()
+	if err != nil {
+		return err
+	}
+	for _, job := range jobs {
+		switch job.Status {
+		case models.StatusPaused, models.StatusFailed:
+			if err := m.Resume(job.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // EmitMove reports folder-move progress to the frontend.

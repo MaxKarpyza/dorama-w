@@ -188,6 +188,43 @@ public class WailsJSBridge {
     }
 
     /**
+     * Полноэкранный режим плеера (ландшафт, скрытые панели, включённый экран).
+     * Called from JavaScript: wails.setFullscreen(on)
+     *
+     * @return true, если состояние удалось применить
+     */
+    @JavascriptInterface
+    public boolean setFullscreen(final boolean on) {
+        if (activity == null) return false;
+        try {
+            return startOnUiThread(() -> activity.setPlayerFullscreen(on));
+        } catch (Exception e) {
+            Log.e(TAG, "setFullscreen: " + e);
+            return false;
+        }
+    }
+
+    /**
+     * Открыть нативный плеер (LibVLC) с очередью серий.
+     * Called from JavaScript: wails.openNativePlayer(playlistJson)
+     *
+     * @param playlistJson JSON вида {"items":[...],"startIndex":0}
+     * @return true, если активность удалось запустить
+     */
+    @JavascriptInterface
+    public boolean openNativePlayer(final String playlistJson) {
+        if (playlistJson == null || playlistJson.isEmpty() || activity == null) return false;
+        try {
+            Intent intent = new Intent(activity, PlayerActivity.class);
+            intent.putExtra(PlayerActivity.EXTRA_PLAYLIST, playlistJson);
+            return startOnUiThread(() -> activity.startActivity(intent));
+        } catch (Exception e) {
+            Log.e(TAG, "openNativePlayer: " + e);
+            return false;
+        }
+    }
+
+    /**
      * Выполняет действие на UI-потоке и ждёт результата: JS-мост зовётся из
      * фонового потока WebView, а startActivity должен идти с главного.
      */

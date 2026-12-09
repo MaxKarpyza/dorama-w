@@ -9,28 +9,40 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // @ts-ignore: Unused imports
 import * as models$0 from "../models/models.js";
 
-export function Countries(): $CancellablePromise<models$0.Genre[] | null> {
-    return $Call.ByID(1365402640);
+export function Countries(provider: string): $CancellablePromise<models$0.Genre[] | null> {
+    return $Call.ByID(1365402640, provider);
 }
 
 export function Discover(q: models$0.DiscoverQuery): $CancellablePromise<models$0.Page> {
     return $Call.ByID(3182510377, q);
 }
 
-export function Genres(): $CancellablePromise<models$0.Genre[] | null> {
-    return $Call.ByID(1491607346);
+/**
+ * DubbedEpisodes returns, per title id, the number of episodes that have a
+ * voice track — the badge on catalog cards. One request per title
+ * (releases/{id}/episodes), cached for 24 hours; titles from another provider
+ * and failed lookups are simply absent from the answer. Every computed count
+ * is also emitted as catalog:dubbed, so the badges fill in as they arrive
+ * instead of waiting for the slowest title.
+ */
+export function DubbedEpisodes(ids: string[] | null): $CancellablePromise<{ [_ in string]?: number } | null> {
+    return $Call.ByID(3652041534, ids);
 }
 
-export function Home(): $CancellablePromise<models$0.Home | null> {
-    return $Call.ByID(1331882457);
+export function Genres(provider: string): $CancellablePromise<models$0.Genre[] | null> {
+    return $Call.ByID(1491607346, provider);
 }
 
 export function Person(id: string): $CancellablePromise<models$0.Person | null> {
     return $Call.ByID(4196705915, id);
 }
 
-export function Provider(): $CancellablePromise<models$0.ProviderInfo> {
-    return $Call.ByID(1123604659);
+/**
+ * Refresh drops cached listings so the next request checks the server for
+ * new titles instead of serving the six-hour cache.
+ */
+export function Refresh(): $CancellablePromise<void> {
+    return $Call.ByID(3120687325);
 }
 
 export function Search(query: string, page: number): $CancellablePromise<models$0.Page> {
@@ -41,18 +53,14 @@ export function Season(id: string, season: number): $CancellablePromise<models$0
     return $Call.ByID(3321075011, id, season);
 }
 
-export function Sorts(): $CancellablePromise<models$0.SortOption[] | null> {
-    return $Call.ByID(988865823);
+export function Sorts(provider: string): $CancellablePromise<models$0.SortOption[] | null> {
+    return $Call.ByID(988865823, provider);
 }
 
-export function Tags(group: string): $CancellablePromise<models$0.Tag[] | null> {
-    return $Call.ByID(2450332719, group);
+export function Tags(group: string, provider: string): $CancellablePromise<models$0.Tag[] | null> {
+    return $Call.ByID(2450332719, group, provider);
 }
 
 export function Title(id: string): $CancellablePromise<models$0.TitleDetails | null> {
     return $Call.ByID(3062137664, id);
-}
-
-export function Years(): $CancellablePromise<number[] | null> {
-    return $Call.ByID(3262491576);
 }

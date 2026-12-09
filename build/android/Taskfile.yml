@@ -4,9 +4,9 @@ includes:
   common: ../Taskfile.yml
 
 vars:
-  APP_ID: '{{.APP_ID | default "com.wails.app"}}'
-  MIN_SDK: '21'
-  TARGET_SDK: '35'
+  APP_ID: '{{.APP_ID | default "ru.doramaw.app"}}'
+  MIN_SDK: '24'
+  TARGET_SDK: '36'
   # The emulator runs the host architecture; physical devices are arm64
   HOST_ARCH:
     sh: '[ "$(uname -m)" = "x86_64" ] && echo "amd64" || echo "arm64"'

@@ -3,7 +3,6 @@
 package app
 
 import (
-	"fmt"
 	"os/exec"
 	"runtime"
 )
@@ -23,9 +22,4 @@ func openPath(target string) error {
 		cmd = exec.Command("xdg-open", target)
 	}
 	return cmd.Start()
-}
-
-// mediaURL returns the URL the webview uses to play a local file.
-func mediaURL(fileID int64, absPath string) string {
-	return fmt.Sprintf("/media/%d", fileID)
 }

@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"doramaw/internal/download"
+	"doramaw/internal/logfile"
 	"doramaw/internal/models"
 	"doramaw/internal/resolve"
-	"doramaw/internal/store"
 )
 
 // EpisodeService exposes dubbed/subtitled episodes of catalog releases and
@@ -34,6 +34,17 @@ type overviewEntry struct {
 	at   time.Time
 	data *models.SeasonOverview
 }
+
+// Overview cache limits: entries expire after a minute and, when the cache is
+// full, the oldest ones are dropped so it does not grow with every visited
+// season.
+const (
+	overviewTTL  = time.Minute
+	overviewSize = 64
+)
+
+// errAlreadyQueued is returned by queueEpisode when the episode has a job.
+var errAlreadyQueued = errors.New("уже в очереди")
 
 func NewEpisodeService(a *App) *EpisodeService {
 	return &EpisodeService{app: a, ovCache: map[string]overviewEntry{}}
@@ -58,43 +69,6 @@ func (e *EpisodeService) releaseSources(ctx context.Context, titleID string) []m
 	return list
 }
 
-// Translations lists dubs and subtitle tracks that can be downloaded for one
-// episode of a release.
-func (e *EpisodeService) Translations(titleID string, season int) ([]models.Translation, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if e.isMovie(ctx, titleID) {
-		return sortTranslations(e.releaseSources(ctx, titleID)), nil
-	}
-	eps, err := e.app.episodeRefs(ctx, titleID, season)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]models.Translation, 0)
-	seen := map[int]bool{}
-	tries := 0
-	for _, ep := range eps {
-		if tries >= 3 || len(out) > 0 && tries >= 1 {
-			break
-		}
-		tries++
-		list, err := e.app.Catalog.EpisodeTranslations(ctx, atoiSafe(ep.ID))
-		if err != nil {
-			continue
-		}
-		for _, tr := range list {
-			sources := usableSources(tr.Sources)
-			if seen[tr.ID] || len(sources) == 0 {
-				continue
-			}
-			seen[tr.ID] = true
-			tr.Sources = sources
-			out = append(out, tr)
-		}
-	}
-	return out, nil
-}
-
 // EpisodeTranslations lists downloadable tracks of exactly one episode.
 func (e *EpisodeService) EpisodeTranslations(titleID string, season, episode int) ([]models.Translation, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -111,7 +85,7 @@ func (e *EpisodeService) EpisodeTranslations(titleID string, season, episode int
 		if ep.Number != episode {
 			continue
 		}
-		list, err := e.app.Catalog.EpisodeTranslations(ctx, atoiSafe(ep.ID))
+		list, err := e.app.Catalog.EpisodeTranslations(ctx, titleID, ep.Season, ep.Number, atoiSafe(ep.ID))
 		if err != nil {
 			return nil, err
 		}
@@ -136,7 +110,7 @@ func (e *EpisodeService) EpisodeTranslations(titleID string, season, episode int
 func (e *EpisodeService) Overview(titleID string, season int) (*models.SeasonOverview, error) {
 	key := fmt.Sprintf("%s:%d", titleID, season)
 	e.ovMu.Lock()
-	if c, ok := e.ovCache[key]; ok && time.Since(c.at) < time.Minute {
+	if c, ok := e.ovCache[key]; ok && time.Since(c.at) < overviewTTL {
 		e.ovMu.Unlock()
 		return c.data, nil
 	}
@@ -161,7 +135,7 @@ func (e *EpisodeService) Overview(titleID string, season int) (*models.SeasonOve
 			}
 			return a.Title < b.Title
 		})
-		return overview, nil
+		return e.cacheOverview(key, overview), nil
 	}
 	eps, err := e.app.episodeRefs(ctx, titleID, season)
 	if err != nil {
@@ -193,14 +167,14 @@ func (e *EpisodeService) Overview(titleID string, season int) (*models.SeasonOve
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			list, err := e.app.Catalog.EpisodeTranslations(ctx, atoiSafe(ep.ID))
+			list, err := e.app.Catalog.EpisodeTranslations(ctx, titleID, ep.Season, ep.Number, atoiSafe(ep.ID))
 			if err != nil {
 				select {
 				case <-ctx.Done():
 					return
 				case <-time.After(500 * time.Millisecond):
 				}
-				list, err = e.app.Catalog.EpisodeTranslations(ctx, atoiSafe(ep.ID))
+				list, err = e.app.Catalog.EpisodeTranslations(ctx, titleID, ep.Season, ep.Number, atoiSafe(ep.ID))
 			}
 			if err != nil {
 				return
@@ -261,10 +235,32 @@ func (e *EpisodeService) Overview(titleID string, season int) (*models.SeasonOve
 		}
 	}
 
+	return e.cacheOverview(key, overview), nil
+}
+
+// cacheOverview stores a fresh overview, dropping expired entries and, when
+// the cache is still over the limit, the oldest ones.
+func (e *EpisodeService) cacheOverview(key string, overview *models.SeasonOverview) *models.SeasonOverview {
+	now := time.Now()
 	e.ovMu.Lock()
-	e.ovCache[key] = overviewEntry{at: time.Now(), data: overview}
-	e.ovMu.Unlock()
-	return overview, nil
+	defer e.ovMu.Unlock()
+	for k, c := range e.ovCache {
+		if now.Sub(c.at) >= overviewTTL {
+			delete(e.ovCache, k)
+		}
+	}
+	for len(e.ovCache) >= overviewSize {
+		var oldest string
+		var oldestAt time.Time
+		for k, c := range e.ovCache {
+			if oldest == "" || c.at.Before(oldestAt) {
+				oldest, oldestAt = k, c.at
+			}
+		}
+		delete(e.ovCache, oldest)
+	}
+	e.ovCache[key] = overviewEntry{at: now, data: overview}
+	return overview
 }
 
 func sortTranslations(list []models.Translation) []models.Translation {
@@ -307,55 +303,135 @@ func kindOrder(kind string) int {
 	return 4
 }
 
-// DownloadEpisodes resolves the chosen episodes and queues them.
+// DownloadEpisodes starts queueing the chosen episodes in the background.
+// Only the request itself is checked here (no title, no episodes, a batch of
+// the same title already running): resolving sources costs network requests
+// per episode, so the loop runs detached from the call and reports through
+// "episodes:progress". The returned BatchResult is always empty; the totals
+// come in the event with final = true.
 func (e *EpisodeService) DownloadEpisodes(req models.BatchDownload) (*models.BatchResult, error) {
 	if req.TitleID == "" {
 		return nil, errors.New("не указан тайтл")
 	}
-	if len(req.Episodes) == 0 {
+	if len(req.Episodes) == 0 && len(req.Seasons) == 0 {
 		return nil, errors.New("не выбраны серии")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	eps, err := e.app.episodeRefs(ctx, req.TitleID, req.Season)
-	if err != nil {
-		return nil, err
+	if !e.app.batchTryLock(req.TitleID) {
+		return nil, errBatchRunning
 	}
-	byNumber := map[int]int{}
-	seasonOf := map[int]int{}
-	for _, ep := range eps {
-		byNumber[ep.Number] = atoiSafe(ep.ID)
-		seasonOf[ep.Number] = ep.Season
-	}
-	result := &models.BatchResult{Queued: []string{}, Failed: []struct {
-		Episode int    `json:"episode"`
-		Error   string `json:"error"`
-	}{}}
+	// Counted in subWg so App.Close waits for the batch instead of closing
+	// the store under it.
+	e.app.subWg.Add(1)
+	go func() {
+		defer e.app.subWg.Done()
+		defer e.app.batchUnlock(req.TitleID)
+		e.runBatch(req)
+	}()
+	return &models.BatchResult{Queued: []string{}, Failed: []models.EpisodeFailure{}}, nil
+}
 
-	for _, number := range req.Episodes {
-		episodeID, ok := byNumber[number]
-		if !ok {
-			result.Failed = append(result.Failed, struct {
-				Episode int    `json:"episode"`
-				Error   string `json:"error"`
-			}{number, "серия не найдена"})
+// errBatchRunning is returned when this title's episodes are already being queued.
+var errBatchRunning = errors.New("серии этого тайтла уже добавляются в очередь")
+
+// batchTryLock marks the title as having a batch in flight; a second start
+// for the same title is refused.
+func (a *App) batchTryLock(titleID string) bool {
+	a.batchMu.Lock()
+	defer a.batchMu.Unlock()
+	if a.batchActive[titleID] {
+		return false
+	}
+	if a.batchActive == nil {
+		a.batchActive = map[string]bool{}
+	}
+	a.batchActive[titleID] = true
+	return true
+}
+
+func (a *App) batchUnlock(titleID string) {
+	a.batchMu.Lock()
+	delete(a.batchActive, titleID)
+	a.batchMu.Unlock()
+}
+
+// batchItem is one episode of a batch download with its season and number.
+type batchItem struct {
+	Season    int
+	Number    int
+	EpisodeID int
+}
+
+// planBatch строит очередь серий для одного или нескольких сезонов.
+// refs — серии по сезону; only — фильтр номеров (пусто = все серии сезона).
+func planBatch(refs map[int][]models.Episode, seasons []int, only []int) []batchItem {
+	allowed := map[int]bool{}
+	for _, n := range only {
+		allowed[n] = true
+	}
+	var out []batchItem
+	for _, s := range seasons {
+		list := append([]models.Episode(nil), refs[s]...)
+		sort.SliceStable(list, func(i, j int) bool { return list[i].Number < list[j].Number })
+		for _, ep := range list {
+			if len(only) > 0 && !allowed[ep.Number] {
+				continue
+			}
+			out = append(out, batchItem{Season: s, Number: ep.Number, EpisodeID: atoiSafe(ep.ID)})
+		}
+	}
+	return out
+}
+
+// runBatch resolves and queues the episodes one by one. The context is the
+// watcher's one, so App.Close cancels a batch in progress.
+func (e *EpisodeService) runBatch(req models.BatchDownload) {
+	a := e.app
+	ctx, cancel := context.WithTimeout(a.pollContext(), 10*time.Minute)
+	defer cancel()
+	seasons := req.Seasons
+	if len(seasons) == 0 {
+		seasons = []int{req.Season}
+	}
+	refs := map[int][]models.Episode{}
+	var loadErr error
+	for _, s := range seasons {
+		eps, err := a.episodeRefs(ctx, req.TitleID, s)
+		if err != nil {
+			loadErr = err
 			continue
 		}
-		job, err := e.app.queueEpisode(ctx, queueRequest{
-			TitleID: req.TitleID, EpisodeID: episodeID, Season: req.Season,
-			Episode: number, TranslationID: req.TranslationID, SourceID: req.SourceID,
+		refs[s] = eps
+	}
+	total := 0
+	emit := func(p models.QueueProgress) {
+		p.TitleID, p.Total = req.TitleID, total
+		a.emit("episodes:progress", p)
+	}
+	if len(refs) == 0 {
+		emit(models.QueueProgress{Final: true, Season: req.Season, Error: loadErr.Error()})
+		return
+	}
+	plan := planBatch(refs, seasons, req.Episodes)
+	total = len(plan)
+	result := models.BatchResult{Queued: []string{}, Failed: []models.EpisodeFailure{}}
+	for i, item := range plan {
+		done := i + 1
+		job, err := a.queueEpisode(ctx, queueRequest{
+			TitleID: req.TitleID, EpisodeID: item.EpisodeID, Season: item.Season,
+			Episode: item.Number, TranslationID: req.TranslationID, SourceID: req.SourceID,
 			MaxQuality: req.MaxQuality, Label: req.Label, Conflict: req.Conflict,
 		})
 		if err != nil {
-			result.Failed = append(result.Failed, struct {
-				Episode int    `json:"episode"`
-				Error   string `json:"error"`
-			}{number, err.Error()})
+			result.Failed = append(result.Failed, models.EpisodeFailure{Episode: item.Number, Error: err.Error()})
+			emit(models.QueueProgress{Done: done, Season: item.Season, Episode: item.Number, Error: err.Error()})
 			continue
 		}
+		emit(models.QueueProgress{Done: done, Season: item.Season, Episode: item.Number, OK: true})
 		result.Queued = append(result.Queued, job.ID)
 	}
-	return result, nil
+	// The last event repeats the totals so the dialog need not count them.
+	// Season повторяет запрошенный, иначе одиночный диалог не узнает свой финал.
+	emit(models.QueueProgress{Final: true, Season: req.Season, Queued: result.Queued, Failed: result.Failed})
 }
 
 // CheckExisting reports which episodes already have a target file on disk.
@@ -413,8 +489,13 @@ func (a *App) episodeRefs(ctx context.Context, titleID string, season int) ([]mo
 // queueEpisode resolves one episode into a playable source and adds a job.
 // Фильмы приходят с EpisodeID=0: источники берутся из переводов релиза.
 func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, error) {
+	// While the folder is being moved a job would target the old directory,
+	// which the move deletes afterwards.
+	if movingDir.Load() {
+		return nil, errors.New("идёт перенос папки загрузок, подождите")
+	}
 	if already, err := a.Store.JobForEpisode(req.TitleID, req.EpisodeID); err == nil && already {
-		return nil, errors.New("уже в очереди")
+		return nil, errAlreadyQueued
 	}
 	var translations []models.Translation
 	if req.EpisodeID == 0 {
@@ -424,7 +505,7 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 		}
 		translations = list
 	} else {
-		list, err := a.Catalog.EpisodeTranslations(ctx, req.EpisodeID)
+		list, err := a.Catalog.EpisodeTranslations(ctx, req.TitleID, req.Season, req.Episode, req.EpisodeID)
 		if err != nil {
 			return nil, err
 		}
@@ -436,11 +517,16 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 	sort.SliceStable(translations, func(i, j int) bool {
 		return len(translations[i].Sources) > len(translations[j].Sources)
 	})
+	// The chosen translation goes first, but a dead source there (VK removes
+	// videos often) must not block the download: fall back to the other
+	// translations and sources instead of failing the episode.
+	if req.TranslationID != 0 {
+		sort.SliceStable(translations, func(i, j int) bool {
+			return translations[i].ID == req.TranslationID
+		})
+	}
 	var attempts []string
 	for _, tr := range translations {
-		if req.TranslationID != 0 && tr.ID != req.TranslationID {
-			continue
-		}
 		sources := append([]models.TranslationSource(nil), tr.Sources...)
 		sources = usableSources(sources)
 		if len(sources) == 0 {
@@ -452,9 +538,6 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 			})
 		}
 		for _, src := range sources {
-			if req.SourceID != 0 && src.SourceID != req.SourceID {
-				continue
-			}
 			media, proxy, err := a.resolveSource(ctx, resolve.Request{
 				SourceID: src.SourceID, URL: src.URL, LinkID: src.LinkID,
 				EpisodeID: src.EpisodeID, ReleaseID: releaseID(req.TitleID),
@@ -473,7 +556,7 @@ func (a *App) queueEpisode(ctx context.Context, req queueRequest) (*models.Job, 
 			// Sources whose CDN refuses the token (Rezka/VX/VSD sometimes)
 			// resolve into links that 404 on fetch. Verify before queueing so
 			// the next source gets a chance instead of a failed job.
-			if err := a.verifyLink(ctx, best); err != nil {
+			if err := a.verifyMedia(ctx, best); err != nil {
 				attempts = append(attempts, fmt.Sprintf("%s: %v", src.SourceName, err))
 				continue
 			}
@@ -515,35 +598,46 @@ func usableSources(list []models.TranslationSource) []models.TranslationSource {
 	return out
 }
 
-// verifyLink checks the resolved manifest/file actually responds (200 or a
-// byte-range 206) before the job is queued.
+// verifyMedia checks the resolved manifest/file actually responds (200 or a
+// byte-range 206) before the job is queued. Some CDNs (VK/OK) reject Range
+// probes with HTTP 400, so a plain GET is tried as a fallback.
 func (a *App) verifyMedia(ctx context.Context, m resolve.Media) error {
 	vctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(vctx, http.MethodGet, m.URL, nil)
+	client := a.httpWithProxy(m.Proxy)
+	check := func(withRange bool) (int, error) {
+		req, err := http.NewRequestWithContext(vctx, http.MethodGet, m.URL, nil)
+		if err != nil {
+			return 0, err
+		}
+		req.Header.Set("User-Agent", resolve.DefaultUA)
+		if withRange {
+			req.Header.Set("Range", "bytes=0-0")
+		}
+		for k, v := range m.Headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, err
+		}
+		defer resp.Body.Close()
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 256<<10))
+		return resp.StatusCode, nil
+	}
+	status, err := check(true)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", resolve.DefaultUA)
-	req.Header.Set("Range", "bytes=0-0")
-	for k, v := range m.Headers {
-		req.Header.Set(k, v)
+	if status == http.StatusBadRequest {
+		if status, err = check(false); err != nil {
+			return err
+		}
 	}
-	resp, err := a.httpWithProxy(m.Proxy).Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+	if status == http.StatusOK || status == http.StatusPartialContent {
 		return nil
 	}
-	return fmt.Errorf("ссылка недоступна (HTTP %d)", resp.StatusCode)
-}
-
-// verifyLink is verifyMedia for the chosen best variant.
-func (a *App) verifyLink(ctx context.Context, m resolve.Media) error {
-	return a.verifyMedia(ctx, m)
+	return fmt.Errorf("ссылка недоступна (HTTP %d)", status)
 }
 
 // httpWithProxy returns a shared client for the proxy URL.
@@ -591,8 +685,6 @@ func atoiSafe(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(s))
 	return n
 }
-
-func storeStamp() string { return store.NowStamp() }
 
 func releaseID(titleID string) int {
 	if i := strings.LastIndexByte(titleID, ':'); i >= 0 {
@@ -660,7 +752,24 @@ func (e *EpisodeService) SetEnabled(titleID string, enabled bool) (*models.Subsc
 	return e.app.Store.Subscription(titleID)
 }
 
-// CheckNow runs one subscription poll immediately.
+// CheckNow starts one subscription poll in the background and returns at
+// once: polling can take minutes, the result lands in the subscriptions'
+// lastCheckAt/lastError and the subscription:queued event. A second call
+// while a check is running returns an error.
 func (e *EpisodeService) CheckNow() error {
-	return e.app.checkSubscriptions(true)
+	a := e.app
+	if !a.subMu.TryLock() {
+		return errCheckRunning
+	}
+	// Counted in subWg so App.Close waits for the poll instead of closing
+	// the store under it.
+	a.subWg.Add(1)
+	go func() {
+		defer a.subWg.Done()
+		defer a.subMu.Unlock()
+		if err := a.pollSubscriptions(a.pollContext()); err != nil {
+			logfile.Errorf("subscriptions: %v", err)
+		}
+	}()
+	return nil
 }

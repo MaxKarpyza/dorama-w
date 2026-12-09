@@ -3,7 +3,6 @@ package resolve
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +41,9 @@ func (r *Resolver) resolveNextEmbed(ctx context.Context, pageURL, proxy string) 
 	if err != nil {
 		return nil, err
 	}
+	if err := r.checkTarget(pageURL); err != nil {
+		return nil, err
+	}
 	ua := r.ua
 	if ua == "" {
 		ua = defaultUA
@@ -74,24 +76,10 @@ func (r *Resolver) resolveNextEmbed(ctx context.Context, pageURL, proxy string) 
 		return nil, ErrNoSources
 	}
 
-	wantSeason, wantEpisode := queryInt(u, "season"), queryInt(u, "episode")
-	var chosen []nextEmbedEpisode
-	for _, ep := range episodes {
-		if wantEpisode > 0 {
-			if num(ep.Episode) != wantEpisode {
-				continue
-			}
-			if wantSeason > 0 && num(ep.Season) != wantSeason {
-				continue
-			}
-		}
-		if ep.HLS == "" && ep.Dash == "" {
-			continue
-		}
-		chosen = append(chosen, ep)
-	}
-	if len(chosen) == 0 && wantEpisode > 0 {
-		chosen = episodes[:1]
+	chosen := nextEmbedChoose(episodes, queryInt(u, "season"), queryInt(u, "episode"))
+	// Запрошенной серии нет у источника — подсовывать первую нельзя.
+	if len(chosen) == 0 && queryInt(u, "episode") > 0 {
+		return nil, ErrNoSources
 	}
 
 	headers := map[string]string{"Referer": kodikOrigin(u) + "/", "User-Agent": ua}
@@ -110,6 +98,26 @@ func (r *Resolver) resolveNextEmbed(ctx context.Context, pageURL, proxy string) 
 	return out, nil
 }
 
+// nextEmbedChoose returns the episodes with a stream that match the requested
+// season and episode exactly. An unspecified episode (0) means every episode;
+// an unspecified season means every season.
+func nextEmbedChoose(episodes []nextEmbedEpisode, wantSeason, wantEpisode int) []nextEmbedEpisode {
+	var chosen []nextEmbedEpisode
+	for _, ep := range episodes {
+		if wantEpisode > 0 && num(ep.Episode) != wantEpisode {
+			continue
+		}
+		if wantSeason > 0 && num(ep.Season) != wantSeason {
+			continue
+		}
+		if ep.HLS == "" && ep.Dash == "" {
+			continue
+		}
+		chosen = append(chosen, ep)
+	}
+	return chosen
+}
+
 // nextEmbedEpisodes extracts per-episode manifests from the page JSON.
 func nextEmbedEpisodes(html string) ([]nextEmbedEpisode, error) {
 	m := nextEmbedSeasonsRe.FindStringSubmatchIndex(html)
@@ -121,14 +129,27 @@ func nextEmbedEpisodes(html string) ([]nextEmbedEpisode, error) {
 		return nil, ErrNoSources
 	}
 	var seasons []struct {
+		Season   any                `json:"season"` // строка или число
 		Episodes []nextEmbedEpisode `json:"episodes"`
 	}
 	if err := json.Unmarshal([]byte(raw), &seasons); err != nil {
 		return nil, err
 	}
 	var out []nextEmbedEpisode
+	// Номер сезона стоит на объекте сезона, а не на серии: без него выбор по
+	// сезону не совпадал никогда.
 	for _, s := range seasons {
-		out = append(out, s.Episodes...)
+		for _, ep := range s.Episodes {
+			if ep.Season == "" {
+				switch v := s.Season.(type) {
+				case string:
+					ep.Season = v
+				case float64:
+					ep.Season = strconv.Itoa(int(v))
+				}
+			}
+			out = append(out, ep)
+		}
 	}
 	return out, nil
 }
@@ -169,5 +190,3 @@ func num(s string) int {
 	n, _ := strconv.Atoi(strings.TrimSpace(s))
 	return n
 }
-
-var _ = errors.New

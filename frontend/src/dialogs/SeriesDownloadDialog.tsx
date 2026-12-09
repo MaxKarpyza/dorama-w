@@ -1,12 +1,35 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   SeasonOverview,
   Subscription,
   Translation,
   TranslationStat,
 } from "../../bindings/doramaw/internal/models/models.js";
-import { Episodes, errorText } from "../api";
+import { Episodes, errorText, on } from "../api";
 import { Icon, Modal, useToast } from "../components";
+
+// Событие "episodes:progress" в базе: по нему виден ход добавления серий, а
+// событие с final = true подводит итог (queued/failed заполнены только в нём).
+// События не генерируют биндинги, поэтому тип задан локально.
+interface QueueProgress {
+  titleId: string;
+  season: number;
+  done: number;
+  total: number;
+  episode: number;
+  ok: boolean;
+  error?: string;
+  final: boolean;
+  queued?: string[];
+  failed?: { episode: number; error: string }[];
+}
+
+// Параметры поставленного в очередь запроса: нужны в момент финального
+// события, а приходят позже вызова DownloadEpisodes.
+interface PendingQueue {
+  numbers: number[];
+  subscribe: boolean;
+}
 
 const TYPE_LABELS: Record<string, string> = {
   original: "Оригинал",
@@ -70,6 +93,102 @@ export default function SeriesDownloadDialog({
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | undefined>();
   const [existing, setExisting] = useState<{ path: string }[] | null>(null);
+  const [phase, setPhase] = useState<
+    null | "checking" | "queueing" | "subscribing"
+  >(null);
+  const [progress, setProgress] = useState<{
+    done: number;
+    total: number;
+    failed: number;
+    episode: number;
+  } | null>(null);
+  // DownloadEpisodes работает в фоне: запрос запоминается в pendingRef, а
+  // финальное событие episodes:progress завершает его (подписка, тосты,
+  // закрытие). Пока pendingRef заполнен, повторный запуск невозможен.
+  const pendingRef = useRef<PendingQueue | null>(null);
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  // Обработчик финала пересобирается на каждом рендере и берётся через ref:
+  // подписка на событие живёт одну, а замыкание всегда видит актуальные
+  // onClose, toast и параметры запуска.
+  const finishRef = useRef<(p: QueueProgress) => void>(() => {});
+
+  finishRef.current = (p: QueueProgress) => {
+    const job = pendingRef.current;
+    pendingRef.current = null;
+    if (!job) return;
+    // Закрыт до финала: тосты выше ещё показываем, состояние и onClose
+    // родителя не трогаем — диалог уже сменился или закрыт.
+    const stop = (close: boolean) => {
+      if (!aliveRef.current) return;
+      if (close) onClose();
+      else {
+        setPhase(null);
+        setRunning(false);
+      }
+    };
+    // Сезон не загрузился целиком: серия не удалась ни одна.
+    if (p.error && !(p.queued?.length || p.failed?.length)) {
+      setError(p.error);
+      stop(false);
+      return;
+    }
+    const queued = p.queued?.length ?? 0;
+    const failed = p.failed ?? [];
+    if (queued > 0) {
+      toast(`В очередь добавлено: ${queued}`, "ok");
+    }
+    if (failed.length > 0) {
+      const numbers = failed.map((f) => f.episode).join(", ");
+      toast(
+        `Не удалось: ${failed.length} (серии ${numbers}). ${failed[0].error}`,
+        "error",
+      );
+    }
+    if (!job.subscribe) {
+      stop(queued > 0);
+      return;
+    }
+    if (aliveRef.current) setPhase("subscribing");
+    Episodes.Subscribe({
+      titleId,
+      season,
+      translationId: translationId,
+      sourceId: sourceId,
+      fromEpisode: job.numbers[0],
+      maxQuality: maxQuality,
+    })
+      .then(() => stop(queued > 0))
+      .catch((err) => {
+        if (!aliveRef.current) return;
+        setError(errorText(err));
+        stop(false);
+      });
+  };
+
+  // Подписываемся один раз: события идут, пока запрос отмечен в pendingRef.
+  useEffect(() => {
+    const off = on<QueueProgress>("episodes:progress", (p) => {
+      if (!pendingRef.current || p.titleId !== titleId || p.season !== season)
+        return;
+      if (p.final) {
+        finishRef.current(p);
+        return;
+      }
+      setProgress((prev) => ({
+        done: p.done,
+        total: p.total,
+        failed: (prev?.failed ?? 0) + (p.ok ? 0 : 1),
+        episode: p.episode,
+      }));
+    });
+    return off;
+  }, [titleId, season]);
   const episodesKey = useMemo(
     () => episodes.map((e) => e.number).join(","),
     [episodes],
@@ -106,7 +225,14 @@ export default function SeriesDownloadDialog({
         if (!alive) return;
         setTracks(list);
         setSubscription(sub ?? null);
-        if (list.length > 0) setTranslationId(list[0].id);
+        const rank = (t: TranslationStat) =>
+          t.type === "voice" ? 0 : t.type === "original" ? 1 : 2;
+        const best = [...list].sort((a, b) => {
+          const r = rank(a) - rank(b);
+          if (r !== 0) return r;
+          return b.episodes - a.episodes;
+        })[0];
+        if (best) setTranslationId(best.id);
         if (sub && !single) {
           setSubscribe(true);
           setSelected(
@@ -209,11 +335,16 @@ export default function SeriesDownloadDialog({
   const queue = async (conflict: string) => {
     setRunning(true);
     setError(undefined);
+    const numbers = [...selected].sort((a, b) => a - b);
+    setProgress({ done: 0, total: numbers.length, failed: 0, episode: 0 });
+    setPhase("queueing");
+    pendingRef.current = { numbers, subscribe: subscribe && !single };
     try {
-      const numbers = [...selected].sort((a, b) => a - b);
-      const result = await Episodes.DownloadEpisodes({
+      // Фон: результат пуст, итог приходит событием с final = true.
+      await Episodes.DownloadEpisodes({
         titleId,
         season,
+        seasons: null,
         episodes: numbers,
         translationId,
         sourceId,
@@ -221,33 +352,16 @@ export default function SeriesDownloadDialog({
         label: "",
         conflict,
       });
-      if (subscribe && !single) {
-        await Episodes.Subscribe({
-          titleId,
-          translationId,
-          sourceId,
-          season,
-          fromEpisode: numbers[0],
-          maxQuality,
-        });
-      }
-      const queued = result?.queued?.length ?? 0;
-      const failed = result?.failed ?? [];
-      if (queued > 0) {
-        toast(`В очередь добавлено: ${queued}`, "ok");
-      }
-      if (failed.length > 0) {
-        const numbers = failed.map((f) => f.episode).join(", ");
-        toast(
-          `Не удалось: ${failed.length} (серии ${numbers}). ${failed[0].error}`,
-          "error",
-        );
-      }
-      if (queued > 0) onClose();
     } catch (err) {
+      pendingRef.current = null;
       setError(errorText(err));
     } finally {
-      setRunning(false);
+      // Финальное событие уже обработано или запрос отклонён — освобождаем
+      // диалог; иначе он занят до финала.
+      if (!pendingRef.current) {
+        setPhase(null);
+        setRunning(false);
+      }
     }
   };
 
@@ -259,6 +373,8 @@ export default function SeriesDownloadDialog({
     setRunning(true);
     setError(undefined);
     setExisting(null);
+    setProgress(null);
+    setPhase("checking");
     const numbers = [...selected].sort((a, b) => a - b);
     let found: { path: string }[] = [];
     try {
@@ -267,16 +383,78 @@ export default function SeriesDownloadDialog({
       found = [];
     }
     if (found.length > 0) {
-      setExisting(found);
+      setPhase(null);
       setRunning(false);
+      setExisting(found);
       return;
     }
     await queue("");
   };
 
+  // Подзаголовок и детали панели прогресса, зависящие от фазы.
+  const panelTitle =
+    phase === "checking"
+      ? "Проверяем существующие файлы"
+      : phase === "subscribing"
+        ? "Включаем автозагрузку новых серий"
+        : "Добавляем серии в очередь";
+  const panelDetail =
+    phase === "checking"
+      ? "Смотрим, какие файлы уже есть в папке загрузок"
+      : phase === "subscribing"
+        ? "Серия появится — запустится автоматически"
+        : progress && progress.episode > 0
+          ? progress.failed > 0
+            ? `Сейчас: серия ${progress.episode} · ошибок: ${progress.failed}`
+            : `Сейчас: серия ${progress.episode}`
+          : "Разбираем источники и ставим серии в очередь";
+  const phaseLabel =
+    phase === "checking"
+      ? "Проверяем…"
+      : phase === "subscribing"
+        ? "Включаем автозагрузку…"
+        : progress && progress.total > 0
+          ? `Добавляем ${progress.done} из ${progress.total}…`
+          : "Добавляем в очередь…";
+
   const title = single
     ? `Скачать серию · ${titleName}`
     : `Скачать серии · ${titleName}`;
+
+  // Видимая панель прогресса во время добавления: она видна и в окне с
+  // существующими файлами, и в основном, пока идёт проверка/постановка в очередь.
+  const progressPanel = running ? (
+    <div className="queue-panel" role="status" aria-live="polite">
+      <div className="queue-panel-top">
+        <div className="spinner big" />
+        <div className="queue-panel-body">
+          <div className="queue-panel-title">{panelTitle}</div>
+          <div className="queue-panel-detail">{panelDetail}</div>
+        </div>
+        {phase === "queueing" && progress ? (
+          <div className="queue-panel-count">
+            <b>{progress.done}</b>
+            <span>/{progress.total}</span>
+          </div>
+        ) : null}
+      </div>
+      {phase === "queueing" && progress ? (
+        <div className="bar">
+          <span
+            style={{
+              width: `${Math.round(
+                (progress.done / Math.max(1, progress.total)) * 100,
+              )}%`,
+            }}
+          />
+        </div>
+      ) : (
+        <div className="bar indeterminate">
+          <span />
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <Modal title={title} onClose={onClose} wide>
@@ -348,6 +526,7 @@ export default function SeriesDownloadDialog({
                 [MikaSalidle].mp4"
               </button>
             </div>
+            {progressPanel}
             <div className="modal-actions">
               <button
                 className="btn ghost"
@@ -512,6 +691,7 @@ export default function SeriesDownloadDialog({
                   </>
                 )}
 
+                {progressPanel}
                 <div className="modal-actions">
                   <button className="btn ghost" onClick={onClose}>
                     Отмена
@@ -523,7 +703,7 @@ export default function SeriesDownloadDialog({
                   >
                     {running ? (
                       <>
-                        <div className="spinner small" /> Запускаем…
+                        <div className="spinner small" /> {phaseLabel}
                       </>
                     ) : (
                       <>

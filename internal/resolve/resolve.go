@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,9 +53,13 @@ type Resolver struct {
 	api  *adrama.Client
 	http *http.Client
 	ua   string
+	// allowPrivate отключает запрет запросов на локальные адреса: он включён
+	// только в тестах, где httptest-сервер живёт на 127.0.0.1.
+	allowPrivate bool
 
-	mu      sync.Mutex
-	clients map[string]*http.Client
+	mu           sync.Mutex
+	clients      map[string]*http.Client
+	directClient *http.Client
 }
 
 func New(api *adrama.Client, hc *http.Client) *Resolver {
@@ -64,7 +69,7 @@ func New(api *adrama.Client, hc *http.Client) *Resolver {
 // clientFor returns an HTTP client that goes through the given proxy URL.
 func (r *Resolver) clientFor(proxy string) *http.Client {
 	if proxy == "" {
-		return r.http
+		return r.direct()
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -76,7 +81,23 @@ func (r *Resolver) clientFor(proxy string) *http.Client {
 	return c
 }
 
-// transportFor builds a transport for the proxy URL, or the default one.
+// direct returns the client for requests without a proxy. Its transport checks
+// the IP actually connected to, so a page URL from a source cannot reach the
+// machine's own network even when its name resolves to a local address.
+func (r *Resolver) direct() *http.Client {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.directClient != nil {
+		return r.directClient
+	}
+	c := &http.Client{Transport: r.transportFor(""), Timeout: r.http.Timeout}
+	r.directClient = c
+	return c
+}
+
+// transportFor builds a transport for the proxy URL, or the default one. A
+// direct transport refuses local addresses at dial time; a proxied one leaves
+// the resolving to the proxy (the proxy itself may live on 127.0.0.1).
 func (r *Resolver) transportFor(proxy string) *http.Transport {
 	base, ok := r.http.Transport.(*http.Transport)
 	if proxy != "" {
@@ -97,10 +118,31 @@ func (r *Resolver) transportFor(proxy string) *http.Transport {
 			}
 		}
 	}
+	var t *http.Transport
 	if ok {
-		return base
+		// Клон: запрет локальной сети не должен попасть в общий транспорт.
+		t = base.Clone()
+	} else {
+		t = &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second}
 	}
-	return &http.Transport{MaxIdleConns: 32, MaxIdleConnsPerHost: 8, IdleConnTimeout: 90 * time.Second}
+	if !r.allowPrivate {
+		dial := t.DialContext
+		if dial == nil {
+			d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+			dial = d.DialContext
+		}
+		t.DialContext = adrama.GuardDial(dial)
+	}
+	return t
+}
+
+// checkTarget refuses a URL that comes from source data and points into the
+// user's own network. The same rule is enforced again at dial time.
+func (r *Resolver) checkTarget(raw string) error {
+	if r.allowPrivate || adrama.HostAllowed(raw) {
+		return nil
+	}
+	return fmt.Errorf("resolver: запрос на локальный адрес отклонён: %s", raw)
 }
 
 const defaultUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
@@ -133,11 +175,9 @@ type instruction struct {
 	Input       string            `json:"input"`
 	Output      string            `json:"output"`
 	Map         map[string]any    `json:"map"`
-	Post        []string          `json:"post"`
 	Merge       bool              `json:"merge"`
 	IncludeAuto bool              `json:"include_auto"`
 	MaxQuality  int               `json:"max_quality"`
-	Vars        []string          `json:"vars"`
 }
 
 type initResponse struct {
@@ -179,6 +219,33 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) ([]Media, error) {
 	}
 	if IsRezka(req.URL) {
 		if media, err := r.resolveRezka(ctx, req.URL, req.Proxy); err == nil && len(media) > 0 {
+			return media, nil
+		}
+	}
+	if IsVK(req.URL) {
+		media, err := r.resolveVK(ctx, req.URL, req.Referer, req.Proxy)
+		if err == nil && len(media) > 0 {
+			return media, nil
+		}
+		// The server pipeline may still resolve VK from its own egress.
+		if alt, altErr := r.resolvePipeline(ctx, req); altErr == nil && len(alt) > 0 {
+			return alt, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrNoSources
+	}
+	if IsCdnVideoHub(req.URL) {
+		if media, err := r.resolveCdnVideoHub(ctx, req, req.Proxy); err == nil && len(media) > 0 {
+			return media, nil
+		}
+	}
+	if IsAlloha(req.URL) {
+		return r.resolveAlloha(ctx, req, req.Proxy)
+	}
+	if IsDirectMedia(req.URL) {
+		if media, err := r.resolveDirect(ctx, req, req.Proxy); err == nil && len(media) > 0 {
 			return media, nil
 		}
 	}
@@ -385,6 +452,11 @@ func (e *executor) request(ins instruction) error {
 		if ref, err := url.Parse(target); err == nil {
 			target = u.ResolveReference(ref).String()
 		}
+	}
+	// Адрес собран из страницы плеера — недоверенных данных: локальная сеть
+	// машины не должна быть доступна через такой запрос.
+	if err := e.r.checkTarget(target); err != nil {
+		return err
 	}
 	req, err := http.NewRequestWithContext(e.ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -711,7 +783,7 @@ func (e *executor) serverStep(ins instruction) (bool, error) {
 	if e.r.api == nil || e.session == "" || (strings.EqualFold(ins.Executor, "client") && !e.forceServer) {
 		return false, nil
 	}
-	payload := map[string]any{"session": e.session, "instruction_id": ins.ID, "vars": e.vars}
+	payload := map[string]any{"session": e.session, "instruction_id": ins.ID, "vars": e.stepVars(ins)}
 	var out executeResponse
 	xor := ""
 	if err := e.r.api.PostRaw(e.ctx, "video/pipeline/execute", payload, &out, func(h http.Header) {
@@ -744,6 +816,64 @@ func (e *executor) serverStep(ins instruction) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// serverVarLimit is the size above which a variable is only sent to the API
+// when the instruction reads it. Page bodies reach 8 MiB and every server call
+// started with the whole set of variables.
+const serverVarLimit = 64 << 10
+
+var varRefRe = regexp.MustCompile(`\$\{([^}]+)\}|\$([A-Za-z0-9_-]+)`)
+
+// stepVars builds the variable set for one API call. Small variables go as is:
+// the server executes the instruction against them. A large value (a page
+// body) is sent only when the instruction references it by name.
+func (e *executor) stepVars(ins instruction) map[string]any {
+	used := map[string]bool{"iframe": true}
+	// from/input hold bare variable names, not $references.
+	if ins.From != "" {
+		used[ins.From] = true
+	}
+	if ins.Input != "" {
+		used[ins.Input] = true
+	}
+	addRefs := func(s string) {
+		for _, m := range varRefRe.FindAllStringSubmatch(s, -1) {
+			if m[1] != "" {
+				used[m[1]] = true
+			} else {
+				used[m[2]] = true
+			}
+		}
+	}
+	for _, s := range []string{ins.From, ins.URL, ins.Pattern, ins.Input, ins.Output} {
+		addRefs(s)
+	}
+	for _, s := range ins.Patterns {
+		addRefs(s)
+	}
+	for _, v := range ins.Map {
+		if s, ok := v.(string); ok {
+			addRefs(s)
+		}
+	}
+	for k, v := range ins.Headers {
+		addRefs(k)
+		addRefs(e.str(v))
+	}
+	out := make(map[string]any, len(e.vars))
+	for k, v := range e.vars {
+		if used[k] || !isLargeVar(v) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// isLargeVar reports whether a variable holds a big page body.
+func isLargeVar(v any) bool {
+	s, ok := v.(string)
+	return ok && len(s) > serverVarLimit
 }
 
 // decodeDelta accepts both an object of variables and an empty array.
@@ -801,12 +931,18 @@ func unescapeJSONString(s string) string {
 			b.WriteByte(9)
 			i++
 		case 117: // uXXXX
-			if i+5 < len(s) {
-				if v, err := strconv.ParseUint(s[i+2:i+6], 16, 32); err == nil {
-					b.WriteRune(rune(v))
-					i += 5
-					continue
+			if v, ok := hex4(s[i+2:]); ok {
+				// Суррогатная пара uXXXXuYYYY — один символ за пределами BMP.
+				if v >= 0xd800 && v <= 0xdbff && i+11 < len(s) && s[i+6] == 92 && s[i+7] == 117 {
+					if lo, ok := hex4(s[i+8:]); ok && lo >= 0xdc00 && lo <= 0xdfff {
+						b.WriteRune(rune(0x10000 + (v-0xd800)<<10 + (lo - 0xdc00)))
+						i += 11
+						continue
+					}
 				}
+				b.WriteRune(rune(v))
+				i += 5
+				continue
 			}
 			b.WriteByte(c)
 		default:
@@ -814,6 +950,15 @@ func unescapeJSONString(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// hex4 parses the four hex digits of a \u escape at the start of s.
+func hex4(s string) (uint32, bool) {
+	if len(s) < 4 {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(s[:4], 16, 32)
+	return uint32(v), err == nil
 }
 
 func xorPlaylist(data, key string) string {

@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -24,6 +25,7 @@ import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Log;
 import android.view.View;
+import android.view.WindowManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -77,6 +79,9 @@ public class MainActivity extends AppCompatActivity {
     // network/screen broadcasts don't wake the app.
     private boolean systemReceiversRegistered = false;
     private WebViewAssetLoader assetLoader;
+
+    // Полноэкранный режим плеера: ландшафт, скрытые панели, включённый экран.
+    private boolean playerFullscreen = false;
 
     // The Go-side dialog ID of the in-flight file picker (-1 when idle)
     private int pendingFilePickerCallbackID = -1;
@@ -347,6 +352,32 @@ public class MainActivity extends AppCompatActivity {
         // Тёмный фон приложения: у системных панелей светлые (белые) иконки.
         controller.setAppearanceLightStatusBars(false);
         controller.setAppearanceLightNavigationBars(false);
+    }
+
+    /**
+     * Полноэкранный режим плеера: принудительный ландшафт (даже при включённой
+     * системной блокировке поворота), скрытые системные панели и включённый
+     * экран. Активность не пересоздаётся: orientation/screenSize перечислены
+     * в android:configChanges манифеста. Идемпотентен.
+     */
+    public void setPlayerFullscreen(boolean on) {
+        if (playerFullscreen == on) return;
+        playerFullscreen = on;
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        if (on) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            controller.hide(WindowInsetsCompat.Type.systemBars());
+            controller.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        } else {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            controller.show(WindowInsetsCompat.Type.systemBars());
+            controller.setSystemBarsBehavior(
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_BARS_BY_SWIPE);
+        }
     }
 
     /**
@@ -669,6 +700,7 @@ public class MainActivity extends AppCompatActivity {
         if (n.endsWith(".ts")) return "video/mp2t";
         if (n.endsWith(".m4s")) return "video/mp4";
         if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".vtt")) return "text/vtt";
         if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
         if (n.endsWith(".png")) return "image/png";
         if (n.endsWith(".webp")) return "image/webp";
@@ -1088,7 +1120,36 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         if (bridge != null) {
             bridge.onResume();
+            emitPlayerReturn();
         }
+    }
+
+    /**
+     * Возврат из нативного плеера: PlayerActivity оставляет позиции серий в
+     * player_return.json. Файл читается один раз и удаляется, содержимое уходит
+     * в JS событием "player:return".
+     */
+    private void emitPlayerReturn() {
+        File file = new File(getFilesDir(), PlayerActivity.RETURN_FILE);
+        if (!file.isFile()) return;
+        String json = null;
+        try {
+            byte[] raw = new byte[(int) file.length()];
+            try (InputStream in = new java.io.FileInputStream(file)) {
+                int read = 0;
+                while (read < raw.length) {
+                    int n = in.read(raw, read, raw.length - read);
+                    if (n <= 0) break;
+                    read += n;
+                }
+            }
+            json = new String(raw, java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Log.e(TAG, "emitPlayerReturn: " + e);
+        }
+        // Удаляем всегда: иначе результат пришёл бы повторно на следующем onResume.
+        if (!file.delete()) Log.w(TAG, "emitPlayerReturn: не удалось удалить " + file);
+        if (json != null && !json.isEmpty()) bridge.emitEvent("player:return", json);
     }
 
     @Override
@@ -1121,6 +1182,15 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        // Выход из полноэкрана при уничтожении активности: снять флаги и
+        // показать панели, не роняя приложение, если окна уже нет.
+        if (playerFullscreen) {
+            try {
+                setPlayerFullscreen(false);
+            } catch (Exception e) {
+                Log.w(TAG, "setPlayerFullscreen(false) в onDestroy: " + e);
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }

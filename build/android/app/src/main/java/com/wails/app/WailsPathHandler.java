@@ -48,6 +48,12 @@ public class WailsPathHandler implements WebViewAssetLoader.PathHandler {
 
         // Determine MIME type
         String mimeType = bridge.getAssetMimeType(path);
+        if ("application/octet-stream".equals(mimeType)) {
+            // Пути без расширения (/rimg/..., /thumb/...) от нативной стороны
+            // получают octet-stream; снайфим содержимое, чтобы вебвью
+            // отрисовал картинку, а не выбросил её как чужой тип.
+            mimeType = sniffMimeType(data);
+        }
         if (DEBUG) Log.d(TAG, "Serving " + path + " with type " + mimeType + " (" + data.length + " bytes)");
 
         // Create response
@@ -64,5 +70,30 @@ public class WailsPathHandler implements WebViewAssetLoader.PathHandler {
                 headers,
                 inputStream
         );
+    }
+
+    /** MIME по первым байтам: JPEG, PNG, GIF, WebP и SVG-заглушка кэша картинок. */
+    private static String sniffMimeType(byte[] data) {
+        if (data == null || data.length < 4) {
+            return "application/octet-stream";
+        }
+        if ((data[0] & 0xFF) == 0xFF && (data[1] & 0xFF) == 0xD8 && (data[2] & 0xFF) == 0xFF) {
+            return "image/jpeg";
+        }
+        if ((data[0] & 0xFF) == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') {
+            return "image/png";
+        }
+        if (data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8') {
+            return "image/gif";
+        }
+        if (data.length >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+                && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P') {
+            return "image/webp";
+        }
+        String head = new String(data, 0, Math.min(data.length, 256), java.nio.charset.StandardCharsets.UTF_8).trim();
+        if (head.startsWith("<?xml") || head.startsWith("<svg")) {
+            return "image/svg+xml";
+        }
+        return "application/octet-stream";
     }
 }

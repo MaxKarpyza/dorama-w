@@ -41,30 +41,113 @@ type Client struct {
 	proxyMu   sync.Mutex
 	proxies   []VideoProxy
 	proxiesAt time.Time
+
+	// Очередь поиска сервера: baseFailedAt держит неудачный обход, чтобы каждый
+	// вызов не начинал его заново, а probing схлопывает параллельные вызовы.
+	baseFailedAt time.Time
+	probing      chan struct{}
 }
 
-func NewClient(hc *http.Client, dataDir string) *Client {
-	return &Client{http: hc, dataDir: dataDir}
+// baseRetryDelay is how long a failed server search is remembered.
+const baseRetryDelay = 30 * time.Second
+
+// pingTimeout bounds one server health check: a hanging server must not
+// stretch the search — candidates are probed in parallel, so the search is
+// as slow as the slowest ping.
+const pingTimeout = 4 * time.Second
+
+// listTimeout bounds one server-list source fetch for the same reason.
+const listTimeout = 4 * time.Second
+
+// baseFile keeps the last working API host between launches: without it every
+// start re-probes the list, and a dead first candidate costs the whole ping.
+func (c *Client) baseFile() string {
+	return filepath.Join(c.dataDir, "adrama-base")
 }
 
-// Base returns the currently selected API host (resolved lazily).
-func (c *Client) Base(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	base := c.base
-	c.mu.Unlock()
-	if base != "" {
-		return base, nil
+func (c *Client) loadBase() {
+	if c.dataDir == "" {
+		return
 	}
-	servers := c.loadServers(ctx)
-	for _, s := range servers {
-		if c.ping(ctx, s) {
-			c.mu.Lock()
+	if b, err := os.ReadFile(c.baseFile()); err == nil {
+		if s := strings.TrimSpace(string(b)); strings.HasPrefix(s, "https://") {
 			c.base = s
-			c.mu.Unlock()
-			return s, nil
 		}
 	}
-	return "", errors.New("adrama: нет доступного сервера")
+}
+
+func (c *Client) saveBase(base string) {
+	if c.dataDir == "" || base == "" {
+		return
+	}
+	_ = os.WriteFile(c.baseFile(), []byte(base), 0o644)
+}
+
+// requestTimeout bounds one API call even when the caller's context has no
+// deadline of its own.
+const requestTimeout = 30 * time.Second
+
+var errNoServer = errors.New("adrama: нет доступного сервера")
+
+func NewClient(hc *http.Client, dataDir string) *Client {
+	c := &Client{http: hc, dataDir: dataDir}
+	c.loadBase()
+	return c
+}
+
+// Base returns the currently selected API host (resolved lazily). A failed
+// search is remembered for baseRetryDelay; callers that arrive while another
+// one is searching wait for its result instead of repeating the probes.
+func (c *Client) Base(ctx context.Context) (string, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		c.mu.Lock()
+		if c.base != "" {
+			base := c.base
+			c.mu.Unlock()
+			return base, nil
+		}
+		if wait := c.probing; wait != nil {
+			c.mu.Unlock()
+			select {
+			case <-wait:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+			continue
+		}
+		if !c.baseFailedAt.IsZero() && time.Since(c.baseFailedAt) < baseRetryDelay {
+			c.mu.Unlock()
+			return "", errNoServer
+		}
+		wait := make(chan struct{})
+		c.probing = wait
+		c.mu.Unlock()
+
+		servers := c.loadServers(ctx)
+		found := probeServers(ctx, c.http, servers)
+		c.mu.Lock()
+		c.base = found
+		c.baseFailedAt = time.Time{}
+		// Отмена контекста вызывающего кода — не доказательство того, что
+		// серверы недоступны: такой обход не запоминается как неудача.
+		if found == "" && ctx.Err() == nil {
+			c.baseFailedAt = time.Now()
+		}
+		c.probing = nil
+		close(wait)
+		c.mu.Unlock()
+		if found != "" {
+			c.saveBase(found)
+			return found, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errNoServer
+	}
 }
 
 func (c *Client) invalidate() {
@@ -73,38 +156,86 @@ func (c *Client) invalidate() {
 	c.mu.Unlock()
 }
 
+// loadServers fetches the mirror list in parallel; the first complete list
+// wins. A source that hangs is cut off by listTimeout instead of stretching
+// the start of every search.
 func (c *Client) loadServers(ctx context.Context) []string {
+	type result struct {
+		list []string
+	}
+	ch := make(chan result, len(serverListURLs))
 	for _, u := range serverListURLs {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := c.http.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		var list []string
-		if json.Unmarshal(body, &list) == nil && len(list) > 0 {
-			return list
+		go func(u string) {
+			lctx, cancel := context.WithTimeout(ctx, listTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(lctx, http.MethodGet, u, nil)
+			if err != nil {
+				ch <- result{}
+				return
+			}
+			resp, err := c.http.Do(req)
+			if err != nil {
+				ch <- result{}
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			var list []string
+			if json.Unmarshal(body, &list) == nil && len(list) > 0 {
+				ch <- result{list}
+				return
+			}
+			ch <- result{}
+		}(u)
+	}
+	for range serverListURLs {
+		if r := <-ch; r.list != nil {
+			return r.list
 		}
 	}
 	return fallbackServers
 }
 
-func (c *Client) ping(ctx context.Context, base string) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"ping", nil)
-	if err != nil {
-		return false
+// probeServers pings all candidates at once and returns the first that
+// answers. Sequential probing made a dead first candidate delay every start
+// by its whole connection timeout.
+func probeServers(ctx context.Context, hc *http.Client, servers []string) string {
+	if len(servers) == 0 {
+		return ""
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return false
+	ch := make(chan string, len(servers))
+	for _, s := range servers {
+		go func(s string) {
+			pctx, cancel := context.WithTimeout(ctx, pingTimeout)
+			defer cancel()
+			req, err := http.NewRequestWithContext(pctx, http.MethodGet, s+"ping", nil)
+			if err != nil {
+				ch <- ""
+				return
+			}
+			resp, err := hc.Do(req)
+			if err != nil {
+				ch <- ""
+				return
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				ch <- s
+				return
+			}
+			ch <- ""
+		}(s)
 	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode == http.StatusOK
+	// Ждём все пинги: они и так параллельны, а ранняя отсечка ломает
+	// семантику «один обход — один пинг на кандидата».
+	found := ""
+	for range servers {
+		if s := <-ch; s != "" && found == "" {
+			found = s
+		}
+	}
+	return found
 }
 
 // DeviceID returns a stable per-install id (persisted next to the database).
@@ -144,6 +275,8 @@ func newUUID() (string, error) {
 
 // Request performs a signed API call and decodes data into out.
 func (c *Client) Request(ctx context.Context, method, path string, query url.Values, body any, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	did, err := c.DeviceID()
 	if err != nil {
 		return err
@@ -204,10 +337,7 @@ func (c *Client) Request(ctx context.Context, method, path string, query url.Val
 		if err != nil {
 			return err
 		}
-		if resp.StatusCode == http.StatusTooManyRequests {
-			time.Sleep(700 * time.Millisecond)
-			continue
-		}
+		isLimited := resp.StatusCode == http.StatusTooManyRequests
 		var env struct {
 			Success bool            `json:"success"`
 			Status  int             `json:"status"`
@@ -218,8 +348,20 @@ func (c *Client) Request(ctx context.Context, method, path string, query url.Val
 				Reason string `json:"reason"`
 			} `json:"detail"`
 		}
-		if err := json.Unmarshal(raw, &env); err != nil {
+		if err := json.Unmarshal(raw, &env); err != nil && !isLimited {
 			return fmt.Errorf("adrama: ответ не разобран (%d)", resp.StatusCode)
+		}
+		if isLimited || env.Status == http.StatusTooManyRequests {
+			// Второй 429 подряд — уже ответ сервера, а не повод спать дальше.
+			if attempt > 0 {
+				return apiError(http.StatusTooManyRequests, env.Error)
+			}
+			select {
+			case <-time.After(700 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			continue
 		}
 		if env.Status == http.StatusUpgradeRequired || env.Detail.Reason == "token_missing" {
 			if attempt == 0 {
@@ -279,6 +421,8 @@ func (c *Client) Get(ctx context.Context, path string, q url.Values, out any) er
 
 // PostRaw is Post with access to the response headers.
 func (c *Client) PostRaw(ctx context.Context, path string, body any, out any, onHeader func(http.Header)) error {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	did, err := c.DeviceID()
 	if err != nil {
 		return err
@@ -357,6 +501,8 @@ func (c *Client) Config(ctx context.Context) (json.RawMessage, error) {
 // filter dictionary (countries, genres) for unsigned requests, while signed ones
 // get a trimmed regional list.
 func (c *Client) PublicConfig(ctx context.Context) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	base, err := c.Base(ctx)
 	if err != nil {
 		return nil, err

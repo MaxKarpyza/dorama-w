@@ -5,9 +5,8 @@ import * as Episodes from "../bindings/doramaw/internal/app/episodeservice.js";
 import * as Library from "../bindings/doramaw/internal/app/libraryservice.js";
 import * as Player from "../bindings/doramaw/internal/app/playerservice.js";
 import * as Settings from "../bindings/doramaw/internal/app/settingsservice.js";
-import * as Events_ from "../bindings/events/index.js";
 
-export { Catalog, Downloads, Episodes, Library, Player, Settings, Events_ };
+export { Catalog, Downloads, Episodes, Library, Player, Settings };
 export type * as Models from "../bindings/doramaw/internal/models/models.js";
 
 const callPrefixes = ["Binding call failed: ", "failed to call binding: "];
@@ -27,17 +26,32 @@ export function on<T>(name: string, cb: (data: T) => void): () => void {
   return Events.On(name, (event: any) => cb(event.data as T));
 }
 
+/** Base64url (без выравнивания) — безопасный набор символов для пути URL. */
+function base64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary)
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+}
+
 export function imageUrl(
   path: string | null | undefined,
   size = "w342",
 ): string {
   if (!path) return "";
-  if (path.startsWith("http")) return path;
+  if (path.startsWith("http")) {
+    // Миниатюры со сторонних CDN идут через локальный кэш, полную версию
+    // при просмотре тянем напрямую — её на диск не складываем.
+    // Адрес уходит в пути, а не в query: Android-мост ассетов
+    // (WebViewAssetLoader) отбрасывает query-строку, и /rimg/{size}?u=…
+    // до бэкенда не доезжает — картинки на телефоне ломаются.
+    if (size === "original") return path;
+    return `/rimg/${size}/${base64Url(path)}`;
+  }
   return `/img/${size}${path.startsWith("/") ? "" : "/"}${path}`;
-}
-
-export function thumbUrl(fileId: number): string {
-  return `/thumb/${fileId}`;
 }
 
 export function formatDate(value: string | null | undefined): string {
@@ -45,6 +59,12 @@ export function formatDate(value: string | null | undefined): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
   if (!m) return value;
   return `${m[3]}.${m[2]}.${m[1]}`;
+}
+
+/** Сегодняшняя дата в формате YYYY-MM-DD по локальному времени, а не UTC. */
+export function localToday(): string {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 export function formatBytes(bytes: number): string {
@@ -84,14 +104,6 @@ export function formatEta(sec: number): string {
   return `${h} ч ${m % 60} мин`;
 }
 
-export const STATUS_LABELS: Record<string, string> = {
-  planned: "Запланировано",
-  watching: "Смотрю",
-  completed: "Просмотрено",
-  paused: "Отложено",
-  dropped: "Брошено",
-};
-
 export const JOB_LABELS: Record<string, string> = {
   queued: "В очереди",
   probing: "Проверка",
@@ -115,4 +127,3 @@ export const COUNTRIES: { code: string; name: string }[] = [
   { code: "IN", name: "Индия" },
   { code: "TR", name: "Турция" },
 ];
-

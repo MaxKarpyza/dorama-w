@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"doramaw/internal/media"
 	"doramaw/internal/models"
@@ -43,13 +42,20 @@ const (
 	outcomeUpdated
 )
 
-// Scan walks every configured library folder. Files already indexed with an
-// unchanged size are skipped; everything else is probed, upserted and matched.
+// Scan walks every configured library folder plus the download folder. Files
+// already indexed with an unchanged size are skipped; everything else is
+// probed, upserted and matched.
 func (s *Scanner) Scan(ctx context.Context) (models.ScanResult, error) {
 	res := models.ScanResult{Files: []models.LocalFile{}}
 	folders, err := s.Store.Folders()
 	if err != nil {
 		return res, err
+	}
+	// Папка загрузок сканируется всегда: серии скачиваются в неё, и часть
+	// могла не индексироваться (старые версии приложения, перенос и
+	// переименование файлов).
+	if dl := strings.TrimSpace(s.Store.GetSettings().DownloadDir); dl != "" {
+		folders = append(folders, dl)
 	}
 	paths := collectVideos(ctx, folders)
 	if err := ctx.Err(); err != nil {
@@ -130,10 +136,22 @@ func (s *Scanner) process(ctx context.Context, path string) (models.LocalFile, o
 	}
 
 	parsed := ParseFilename(filepath.Base(path))
+	dir := filepath.Dir(path)
+	// Папка сезона («S01», «Season 2») — не тайтл: название берётся из
+	// родительской папки, а сезон — из ближайшей папки сезона, если в имени
+	// файла его нет.
+	folderSeason, inSeason := SeasonFolder(filepath.Base(dir))
+	if inSeason && parsed.Episode > 0 && !parsed.seasonInName {
+		parsed.Season = folderSeason
+	}
+	for inSeason {
+		dir = filepath.Dir(dir)
+		_, inSeason = SeasonFolder(filepath.Base(dir))
+	}
 	if parsed.Title == "" {
 		// Files like "S01E02.mkv" or "Серия 7.mkv" get their title from the
 		// containing folder, which is the usual layout for downloaded shows.
-		if folder := cleanTitle(filepath.Base(filepath.Dir(path))); folder != "" {
+		if folder := cleanTitle(filepath.Base(dir)); folder != "" {
 			parsed.Title = folder
 		}
 	}
@@ -143,8 +161,10 @@ func (s *Scanner) process(ctx context.Context, path string) (models.LocalFile, o
 		Season:  parsed.Season,
 		Episode: parsed.Episode,
 	}
-	// A manual attach is never re-evaluated nor overwritten by the scanner.
-	manual := existing != nil && existing.TitleID != "" && s.matchedBy(path) != "auto"
+	// A manual attach or a user detach is never re-evaluated nor overwritten by the scanner.
+	by := s.matchedBy(path)
+	detached := existing != nil && by == "detached"
+	manual := !detached && existing != nil && existing.TitleID != "" && by != "auto"
 	matched := false
 	if manual {
 		f.TitleID, f.Season, f.Episode = existing.TitleID, existing.Season, existing.Episode
@@ -161,7 +181,7 @@ func (s *Scanner) process(ctx context.Context, path string) (models.LocalFile, o
 			f.Container = info.Container
 		}
 	}
-	if !manual && parsed.Title != "" {
+	if !manual && !detached && parsed.Title != "" {
 		if t, ok := s.match(parsed.Title); ok {
 			f.TitleID, f.Season, f.Episode = t.ID, parsed.Season, parsed.Episode
 			matched = true
@@ -196,7 +216,7 @@ func (s *Scanner) matchedBy(path string) string {
 }
 
 func (s *Scanner) match(name string) (models.Title, bool) {
-	norm := normalize(name)
+	norm := Normalize(name)
 	if norm == "" {
 		return models.Title{}, false
 	}
@@ -221,7 +241,7 @@ func (s *Scanner) match(name string) (models.Title, bool) {
 func scoreTitle(t models.Title, norm string) float64 {
 	best := 0.0
 	for _, name := range []string{t.Name, t.OriginalName} {
-		cand := normalize(name)
+		cand := Normalize(name)
 		if cand == "" {
 			continue
 		}
@@ -237,34 +257,20 @@ func scoreTitle(t models.Title, norm string) float64 {
 	return best
 }
 
-func normalize(s string) string {
-	var b strings.Builder
-	space := false
-	for _, r := range strings.ToLower(s) {
-		if r == 'ё' {
-			r = 'е'
-		}
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-			space = false
-			continue
-		}
-		if !space && b.Len() > 0 {
-			b.WriteRune(' ')
-			space = true
-		}
-	}
-	return strings.TrimSpace(b.String())
-}
-
 func collectVideos(ctx context.Context, roots []string) []string {
 	seen := map[string]bool{}
+	seenRoot := map[string]bool{}
 	out := []string{}
 	for _, root := range roots {
 		root = strings.TrimSpace(root)
 		if root == "" {
 			continue
 		}
+		cleanRoot := filepath.Clean(root)
+		if seenRoot[cleanRoot] {
+			continue
+		}
+		seenRoot[cleanRoot] = true
 		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if ctx.Err() != nil {
 				return filepath.SkipAll

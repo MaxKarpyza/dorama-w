@@ -10,6 +10,11 @@ data/
 *.exe
 *.syso
 
+# Локальные черновики и кэши инструментов
+/index.html
+/tmp_probe/
+.ruff_cache/
+
 # Android
 build/android/app/build/
 build/android/build/
@@ -19,4 +24,3 @@ build/android/gen/
 build/android/overlay.json
 build/android/app/src/main/jniLibs/
 build/android/ffmpeg/
-bin/*.apk

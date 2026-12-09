@@ -8,8 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -595,15 +593,6 @@ func (m *Manager) downloadHLSSegments(ctx context.Context, job *models.Job, segs
 	return files, nil
 }
 
-type storeSegment = struct {
-	Index      int
-	URL        string
-	RangeStart int64
-	RangeEnd   int64
-	Bytes      int64
-	Status     string
-}
-
 func segmentIV(seg hlsSegment) []byte {
 	if seg.Key != nil && len(seg.Key.IV) == 16 {
 		return seg.Key.IV
@@ -668,24 +657,12 @@ func (m *Manager) fetchSegment(ctx context.Context, headers map[string]string, p
 	doer := m.doerFor(headers, proxy)
 	var size int64
 	err := withRetry(ctx, 3, func() error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, segURL, nil)
-		if err != nil {
-			return err
-		}
-		req.Header.Set("User-Agent", userAgent)
-		if rangeStart >= 0 && rangeEnd >= rangeStart {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", rangeStart, rangeEnd))
-		}
-		resp, err := doer.client.Do(req)
+		resp, err := doer.getRange(ctx, segURL, rangeStart, rangeEnd)
 		if err != nil {
 			return err
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			return &httpStatusError{Code: resp.StatusCode, URL: segURL}
-		}
-		data, err := io.ReadAll(io.LimitReader(doer.throttled(resp.Body, ctx), 128<<20))
+		data, err := readAllLimited(doer.throttled(resp.Body, ctx), 128<<20)
 		if err != nil {
 			return err
 		}

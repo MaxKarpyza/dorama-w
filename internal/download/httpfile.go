@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,7 +25,7 @@ func (m *Manager) runFile(ctx context.Context, job *models.Job, c *counters, wor
 	if err := m.fetchToFile(ctx, job, c, dst, srcURL); err != nil {
 		return nil, err
 	}
-	ext := strings.ToLower(path.Ext(srcURL))
+	ext := urlExt(srcURL)
 	progressive := ext == ".mp4" || ext == ".m4v"
 	if c.bytesTotal.Load() == 0 {
 		if info, err := os.Stat(dst); err == nil {
@@ -89,6 +90,16 @@ func (m *Manager) fetchToFile(ctx context.Context, job *models.Job, c *counters,
 		defer f.Close()
 		return copyWithProgress(ctx, f, doer.throttled(resp.Body, ctx), &c.bytesDone)
 	})
+}
+
+// urlExt returns the lowercased extension of the URL path; the query string
+// ("file.mp4?Signature=...") does not take part in it.
+func urlExt(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(path.Ext(u.Path))
 }
 
 func parseTotalSize(contentRange string) int64 {

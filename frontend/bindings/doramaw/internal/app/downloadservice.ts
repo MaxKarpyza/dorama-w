@@ -51,6 +51,13 @@ export function Pause(id: string): $CancellablePromise<void> {
     return $Call.ByID(1540237553, id);
 }
 
+/**
+ * PauseAll pauses every unfinished download (the «Остановить все» button).
+ */
+export function PauseAll(): $CancellablePromise<void> {
+    return $Call.ByID(1728370824);
+}
+
 export function PickDownloadDir(): $CancellablePromise<string> {
     return $Call.ByID(1422887715);
 }
@@ -65,6 +72,13 @@ export function Remove(id: string, deleteFile: boolean): $CancellablePromise<voi
 
 export function Resume(id: string): $CancellablePromise<void> {
     return $Call.ByID(3386541878, id);
+}
+
+/**
+ * ResumeAll resumes every paused or failed download (the «Запустить все» button).
+ */
+export function ResumeAll(): $CancellablePromise<void> {
+    return $Call.ByID(1784851829);
 }
 
 export function Reveal(id: string): $CancellablePromise<void> {

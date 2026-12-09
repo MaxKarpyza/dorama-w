@@ -1,4 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">DoramaW</string>
+
+    <!-- Нативный плеер (PlayerActivity): подписи кнопок символами. -->
+    <string name="player_back">‹</string>
+    <string name="player_close">✕</string>
+    <string name="player_prev">⏮</string>
+    <string name="player_play">▶</string>
+    <string name="player_pause">⏸</string>
+    <string name="player_next">⏭</string>
+    <string name="player_speed">1x</string>
+    <string name="player_sub">CC</string>
+    <string name="player_audio">AUD</string>
+
+    <string name="player_desc_back">Закрыть</string>
+    <string name="player_desc_prev">Предыдущая серия</string>
+    <string name="player_desc_play">Пауза</string>
+    <string name="player_desc_next">Следующая серия</string>
+    <string name="player_desc_speed">Скорость</string>
+    <string name="player_desc_sub">Субтитры</string>
+    <string name="player_desc_audio">Аудиодорожка</string>
+    <string name="player_title_sub">Субтитры</string>
+    <string name="player_title_audio">Аудиодорожка</string>
+    <string name="player_sub_off">Выключить</string>
+    <string name="player_track">Дорожка %1$d</string>
 </resources>

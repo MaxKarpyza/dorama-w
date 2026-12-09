@@ -40,8 +40,6 @@ func ins(id int, action string, extra map[string]any) instruction {
 		}
 	case "headers":
 		i.Headers = extra["headers"].(map[string]any)
-	case "return":
-		i.Vars = []string{"result"}
 	}
 	return i
 }
@@ -79,6 +77,7 @@ func TestExecuteScenario(t *testing.T) {
 	}
 
 	r := New(nil, &http.Client{Timeout: 10 * time.Second})
+	r.allowPrivate = true
 	media, err := r.Execute(context.Background(), Request{URL: srv.URL + "/page"}, "", scenario)
 	if err != nil {
 		t.Fatal(err)

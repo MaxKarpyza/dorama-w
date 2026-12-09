@@ -10,22 +10,16 @@ import { Downloads, Settings as SettingsApi, errorText, on } from "./api";
 import { AppCtx, type TitleDownloadInfo } from "./context";
 import { BrandGlyph, Icon, useToast } from "./components";
 import { useMediaQuery } from "./hooks";
+import { applyTheme } from "./platform";
 import { navigate, useRoute } from "./router";
 import CatalogPage from "./pages/Catalog";
-import SearchPage from "./pages/Search";
 import TitlePage from "./pages/Title";
 import PersonPage from "./pages/Person";
-import ListsPage from "./pages/Lists";
 import LibraryPage from "./pages/Library";
 import DownloadsPage from "./pages/Downloads";
 import SettingsPage from "./pages/Settings";
 import FolderPicker from "./dialogs/FolderPicker";
-
-function applyTheme(theme: string) {
-  const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-  const value = theme === "system" ? (dark ? "dark" : "light") : theme;
-  document.documentElement.dataset.theme = value;
-}
+import NativePlayer from "./dialogs/NativePlayer";
 
 interface NavItem {
   path: string;
@@ -38,24 +32,17 @@ interface NavItem {
 
 const NAV: NavItem[] = [
   {
-    path: "/catalog",
-    label: "Каталог",
+    path: "/doramas",
+    label: "Дорамы",
     icon: "compass",
     hint: "Дорамы Азии: 11 стран, все жанры и теги (включая BL). Без региональных фильтров.",
   },
   {
-    path: "/search",
-    label: "Поиск",
-    icon: "search",
-    hint: "По русскому или оригинальному названию.",
-  },
-  {
-    path: "/lists",
-    label: "Мои списки",
-    // В нижней навигации подпись короче: шесть пунктов на узком экране.
-    short: "Списки",
-    icon: "bookmark",
-    hint: "Статусы, оценки и заметки хранятся локально.",
+    path: "/series",
+    label: "Сериалы",
+    short: "Сериалы",
+    icon: "film",
+    hint: "Сериалы serialy-novinki.vip: каталог, поиск, страны и жанры.",
   },
   {
     path: "/library",
@@ -232,10 +219,22 @@ export default function App() {
             })}
           </nav>
           <div className="sidebar-foot">
-            <span className="provider-pill">
+            <span
+              className="provider-pill"
+              title={
+                provider?.apiHost
+                  ? `Сервер каталога: ${provider.apiHost}`
+                  : "Сервер каталога ещё не найден"
+              }
+            >
               <span className="provider-dot" />
               {provider?.name ?? "—"}
             </span>
+            {provider?.apiHost ? (
+              <span className="provider-host" title={provider.apiHost}>
+                {provider.apiHost}
+              </span>
+            ) : null}
             <span>v{version || "0.2.0"}</span>
           </div>
         </aside>
@@ -244,6 +243,7 @@ export default function App() {
         </main>
       </div>
       <FolderPicker />
+      <NativePlayer />
     </AppCtx.Provider>
   );
 }
@@ -268,19 +268,19 @@ function Routes({
   if (personMatch)
     return <PersonPage id={decodeURIComponent(personMatch[1])} />;
   switch (path) {
+    case "/doramas":
+      return <CatalogPage key="adrama" />;
     case "/catalog":
-      return <CatalogPage />;
-    case "/search":
-      return <SearchPage initialQuery={query.get("q") ?? ""} />;
-    case "/lists":
-      return <ListsPage />;
+      return <CatalogPage key="adrama" />;
     case "/library":
       return <LibraryPage toast={toast} />;
     case "/downloads":
       return <DownloadsPage toast={toast} />;
     case "/settings":
       return <SettingsPage />;
+    case "/series":
+      return <CatalogPage key="serialy" provider="serialy" />;
     default:
-      return <CatalogPage />;
+      return <CatalogPage key="adrama" />;
   }
 }

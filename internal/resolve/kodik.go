@@ -2,7 +2,6 @@ package resolve
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -71,6 +70,9 @@ func decodeKodik(s string) (string, error) {
 func (r *Resolver) resolveKodik(ctx context.Context, pageURL, referer, proxy string) ([]Media, error) {
 	u, err := url.Parse(pageURL)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.checkTarget(pageURL); err != nil {
 		return nil, err
 	}
 	// Kodik sits behind ddos-guard: the page response sets cookies that the
@@ -214,5 +216,3 @@ func (r *Resolver) resolveKodik(ctx context.Context, pageURL, referer, proxy str
 	}
 	return out, nil
 }
-
-var _ = tls.VersionTLS12

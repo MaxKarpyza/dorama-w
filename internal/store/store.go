@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"doramaw/internal/models"
 )
@@ -53,17 +54,40 @@ func (s *Store) migrate() error {
 	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return err
 	}
-	if version >= 5 {
+	if version >= 7 {
 		return nil
 	}
+	// V7 is the last schema change: a fresh database is created with the full
+	// schema, so it is born at 7.
+	if version == 6 {
+		return s.migrateV7()
+	}
+	if version == 5 {
+		if err := s.migrateV6(); err != nil {
+			return err
+		}
+		return s.migrateV7()
+	}
 	if version == 4 {
-		return s.migrateV5()
+		if err := s.migrateV5(); err != nil {
+			return err
+		}
+		if err := s.migrateV6(); err != nil {
+			return err
+		}
+		return s.migrateV7()
 	}
 	if version == 3 {
 		if err := s.migrateV4(); err != nil {
 			return err
 		}
-		return s.migrateV5()
+		if err := s.migrateV5(); err != nil {
+			return err
+		}
+		if err := s.migrateV6(); err != nil {
+			return err
+		}
+		return s.migrateV7()
 	}
 	if version == 2 {
 		if err := s.migrateV3(); err != nil {
@@ -72,7 +96,13 @@ func (s *Store) migrate() error {
 		if err := s.migrateV4(); err != nil {
 			return err
 		}
-		return s.migrateV5()
+		if err := s.migrateV5(); err != nil {
+			return err
+		}
+		if err := s.migrateV6(); err != nil {
+			return err
+		}
+		return s.migrateV7()
 	}
 	if version == 1 {
 		if err := s.migrateV2(); err != nil {
@@ -84,7 +114,13 @@ func (s *Store) migrate() error {
 		if err := s.migrateV4(); err != nil {
 			return err
 		}
-		return s.migrateV5()
+		if err := s.migrateV5(); err != nil {
+			return err
+		}
+		if err := s.migrateV6(); err != nil {
+			return err
+		}
+		return s.migrateV7()
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -106,14 +142,11 @@ func (s *Store) migrate() error {
 			updated_at TEXT NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS titles_name_idx ON titles(name)`,
 		`CREATE INDEX IF NOT EXISTS titles_original_idx ON titles(original_name)`,
-		`CREATE TABLE IF NOT EXISTS library_entries (
-			title_id TEXT PRIMARY KEY, status TEXT NOT NULL, rating INTEGER NOT NULL DEFAULT 0,
-			favorite INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
-			added_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS episode_progress (
 			title_id TEXT NOT NULL, season INTEGER NOT NULL, episode INTEGER NOT NULL,
 			watched INTEGER NOT NULL DEFAULT 0, position_ms INTEGER NOT NULL DEFAULT 0,
 			duration_ms INTEGER NOT NULL DEFAULT 0, watched_at TEXT NOT NULL DEFAULT '',
+			progress_updated_at TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY(title_id, season, episode))`,
 		`CREATE TABLE IF NOT EXISTS collections (
 			id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, created_at TEXT NOT NULL)`,
@@ -158,7 +191,7 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS local_files_title_idx ON local_files(title_id)`,
 		`CREATE TABLE IF NOT EXISTS library_folders (
 			path TEXT PRIMARY KEY, added_at TEXT NOT NULL)`,
-		`PRAGMA user_version = 4`,
+		`PRAGMA user_version = 7`,
 		`CREATE TABLE IF NOT EXISTS subscriptions (
 			title_id TEXT PRIMARY KEY, title_name TEXT NOT NULL DEFAULT '',
 			poster_path TEXT NOT NULL DEFAULT '', translation_id INTEGER NOT NULL DEFAULT 0,
@@ -235,7 +268,7 @@ func (s *Store) migrateV5() error {
 		return err
 	}
 	type fix struct {
-		id  int64
+		id   int64
 		unix int64
 	}
 	fixes := []fix{}
@@ -271,6 +304,41 @@ func (s *Store) migrateV5() error {
 		}
 	}
 	if _, err := tx.Exec(`PRAGMA user_version = 5`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV6 adds episode_progress.progress_updated_at: the time playback was
+// last saved for the episode. Resume picks the most recently touched one
+// instead of merely the highest season and episode.
+func (s *Store) migrateV6() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`ALTER TABLE episode_progress ADD COLUMN progress_updated_at TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return fmt.Errorf("migration: %w", err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 6`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// migrateV7 drops library_entries: the personal lists feature (status,
+// rating, favorite, note) was removed, so the table is no longer needed.
+func (s *Store) migrateV7() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DROP TABLE IF EXISTS library_entries`); err != nil {
+		return fmt.Errorf("migration: %w", err)
+	}
+	if _, err := tx.Exec(`PRAGMA user_version = 7`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -332,20 +400,6 @@ func (s *Store) SaveSettings(settings models.Settings) error {
 
 // Catalog cache
 
-// CacheVersion returns the app version that filled the catalog cache.
-func (s *Store) CacheVersion() string {
-	var v string
-	_ = s.db.QueryRow(`SELECT value FROM settings WHERE key='cache_version'`).Scan(&v)
-	return v
-}
-
-// SetCacheVersion remembers the app version that filled the catalog cache.
-func (s *Store) SetCacheVersion(v string) error {
-	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES('cache_version',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, v)
-	return err
-}
-
 func (s *Store) CacheGet(key string) ([]byte, bool) {
 	var body []byte
 	var expires string
@@ -367,8 +421,56 @@ func (s *Store) CachePut(key string, body []byte, ttl time.Duration) error {
 	return err
 }
 
-func (s *Store) CachePurge(prefix string) {
-	_, _ = s.db.Exec(`DELETE FROM catalog_cache WHERE key LIKE ?`, prefix+"%")
+// CachePurge deletes every cached response whose key starts with prefix and
+// returns the deleted keys. The selection and the deletion run in one
+// transaction, so the returned keys are exactly the ones that were dropped.
+// An empty prefix clears the whole cache.
+func (s *Store) CachePurge(prefix string) ([]string, error) {
+	return s.cachePurge(`key LIKE ?`, prefix+"%")
+}
+
+// CachePurgeExcept deletes every cached response whose key does not start with
+// prefix — the leftovers of another cache generation. It returns the deleted
+// keys.
+func (s *Store) CachePurgeExcept(prefix string) ([]string, error) {
+	return s.cachePurge(`key NOT LIKE ?`, prefix+"%")
+}
+
+func (s *Store) cachePurge(cond, pattern string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT key FROM catalog_cache WHERE `+cond+` ORDER BY key`, pattern)
+	if err != nil {
+		return nil, err
+	}
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if _, err := tx.Exec(`DELETE FROM catalog_cache WHERE `+cond, pattern); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return keys, nil
 }
 
 // Titles
@@ -471,9 +573,36 @@ func (s *Store) FindTitlesByName(name string, limit int) ([]models.Title, error)
 	if limit <= 0 {
 		limit = 10
 	}
-	like := "%" + name + "%"
-	rows, err := s.db.Query(`SELECT `+titleCols+` FROM titles
-		WHERE name LIKE ? OR original_name LIKE ? ORDER BY vote_count DESC LIMIT ?`, like, like, limit)
+	// SQLite folds case in LIKE for ASCII only and Cyrillic names are the norm
+	// here, so the candidates are filtered in Go on normalized names. The table
+	// holds thousands of rows at most, a full pass is cheap next to a scan.
+	want := foldName(name)
+	if want == "" {
+		return []models.Title{}, nil
+	}
+	rows, err := s.db.Query(`SELECT ` + titleCols + ` FROM titles ORDER BY vote_count DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.Title{}
+	for rows.Next() && len(out) < limit {
+		t, err := scanTitle(rows)
+		if err != nil {
+			return nil, err
+		}
+		if strings.Contains(foldName(t.Name), want) || strings.Contains(foldName(t.OriginalName), want) {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
+}
+
+// AllTitles возвращает весь локальный снапшот тайтлов (самые голосуемые
+// первыми). Используется автоподбором в библиотеке: нечёткое сравнение по
+// всему снапшоту дешевле, чем сетевой поиск, и работает офлайн.
+func (s *Store) AllTitles() ([]models.Title, error) {
+	rows, err := s.db.Query(`SELECT ` + titleCols + ` FROM titles ORDER BY vote_count DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -487,6 +616,29 @@ func (s *Store) FindTitlesByName(name string, limit int) ([]models.Title, error)
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// foldName lowercases a name and keeps letters and digits only, every other
+// run becoming a single space. It mirrors the scanner's normalize, so the
+// candidate list agrees with the score the scanner computes afterwards.
+func foldName(s string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range strings.ToLower(s) {
+		if r == 'ё' {
+			r = 'е'
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			space = false
+			continue
+		}
+		if !space && b.Len() > 0 {
+			b.WriteRune(' ')
+			space = true
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func boolInt(v bool) int {

@@ -4,6 +4,8 @@
 # они не работают, поэтому шаги повторены здесь на PowerShell:
 #   1) overlay + биндинги, 2) фронтенд, 3) libwails.so через NDK, 4) Gradle, 5) adb.
 #
+# Результат всегда в bin/doramaw.apk — рядом с bin/doramaw.exe.
+#
 # Использование:
 #   pwsh -File scripts/build-android.ps1                 # debug APK (обе архитектуры)
 #   pwsh -File scripts/build-android.ps1 -Arch arm64     # только arm64 (устройство)

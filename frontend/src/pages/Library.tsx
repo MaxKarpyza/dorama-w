@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type {
+  LibrarySyncResult,
   LocalFile,
   ScanProgress,
   ScanResult,
@@ -18,8 +19,22 @@ import { Empty, ErrorBox, Icon, PageLoader } from "../components";
 import { useAsync } from "../hooks";
 import { navigate } from "../router";
 import { isAndroid, pickFolder, playExternal } from "../platform";
+import { applyPlayerReturn, playNative } from "../player";
 import AttachDialog from "../dialogs/AttachDialog";
-import PlayerModal from "../dialogs/PlayerModal";
+import SyncResultDialog from "../dialogs/SyncResultDialog";
+
+// Папка сезона внутри папки тайтла не образует отдельную карточку.
+const seasonFolder =
+  /^(?:(?:s|season|сезон)[\s._-]*\d{1,2}|\d{1,2}[\s._-]*(?:season|сезон))$/i;
+
+function titleDir(path: string): string {
+  const dir = path.slice(
+    0,
+    Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"), 0),
+  );
+  const name = dir.split(/[\\/]/).pop() ?? "";
+  return seasonFolder.test(name.trim()) ? titleDir(dir) : dir;
+}
 
 export default function LibraryPage({
   toast,
@@ -30,26 +45,37 @@ export default function LibraryPage({
   const files = useAsync(async () => (await Library.Files()) ?? [], [bump]);
   const folders = useAsync(async () => (await Library.Folders()) ?? [], [bump]);
   const [tab, setTab] = useState("all");
-  const [scan, setScan] = useState<ScanProgress | null>(null);
   const [scanning, setScanning] = useState(false);
   const [attach, setAttach] = useState<LocalFile | null>(null);
-  const [player, setPlayer] = useState<LocalFile | null>(null);
+  const [sync, setSync] = useState<LibrarySyncResult | null>(null);
   const [open, setOpen] = useState<string | null>(null);
 
   useEffect(() => {
-    const offProgress = on<ScanProgress>("scan:progress", (p) => setScan(p));
     const offDone = on<ScanResult>("scan:done", (r) => {
       setScanning(false);
-      setScan(null);
       files.reload();
       toast(
         `Сканирование: добавлено ${r.added}, обновлено ${r.updated}, без привязки ${r.unmatched}`,
         "ok",
       );
     });
+    // Каждая завершённая загрузка меняет файлы библиотеки — перечитываем.
+    const offChanged = on<{ titleId?: string }>("library:changed", () =>
+      files.reload(),
+    );
+    // Автопоиск после сканирования привязывает файлы сам — показываем отчёт.
+    const offSync = on<LibrarySyncResult>("library:sync", (r) => {
+      files.reload();
+      setSync(r);
+    });
+    const offReturn = on("player:return", (p) => {
+      void applyPlayerReturn(p).finally(() => files.reload());
+    });
     return () => {
-      offProgress();
       offDone();
+      offChanged();
+      offSync();
+      offReturn();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -70,10 +96,7 @@ export default function LibraryPage({
       }
     >();
     for (const f of shown) {
-      const dir = f.path.slice(
-        0,
-        Math.max(f.path.lastIndexOf("/"), f.path.lastIndexOf("\\"), 0),
-      );
+      const dir = titleDir(f.path);
       const key = f.titleId ? `title:${f.titleId}` : `folder:${dir}`;
       let g = map.get(key);
       if (!g) {
@@ -110,6 +133,104 @@ export default function LibraryPage({
 
   const openGroup = groups.find((g) => g.key === open) ?? null;
 
+  const openPlayer = async (file: LocalFile, positionMs = 0) => {
+    try {
+      await playNative(openGroup?.files ?? [file], file, positionMs);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
+  };
+
+  const watchedCount = openGroup
+    ? openGroup.files.filter((f) => f.watched).length
+    : 0;
+  // Продолжаем с последней серии, где сохранена позиция: по времени
+  // обновления, а не просто по максимальному номеру.
+  const resumeFile = openGroup
+    ? ([...openGroup.files]
+        .filter((f) => !f.watched && f.positionMs > 0)
+        .sort((a, b) =>
+          (b.progressUpdatedAt || "").localeCompare(a.progressUpdatedAt || ""),
+        )[0] ?? null)
+    : null;
+  const historyExists = openGroup
+    ? watchedCount > 0 || openGroup.files.some((f) => f.positionMs > 0)
+    : false;
+
+  const episodeLabel = (file: LocalFile) =>
+    file.season > 0
+      ? `S${String(file.season).padStart(2, "0")}E${String(file.episode).padStart(2, "0")}`
+      : file.episode > 0
+        ? `Серия ${file.episode}`
+        : file.path.split(/[\\/]/).pop() || "Серия";
+
+  const resetHistory = async () => {
+    if (!openGroup?.titleId) return;
+    if (
+      !window.confirm(
+        `Сбросить историю просмотров «${openGroup.name}»? Все отметки и сохранённые позиции будут удалены.`,
+      )
+    )
+      return;
+    try {
+      await Library.ResetHistory(openGroup.titleId);
+      files.reload();
+      toast("История просмотров сброшена", "ok");
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
+  };
+
+  const watchFromFirst = async () => {
+    if (!openGroup) return;
+    let list = openGroup.files;
+    if (historyExists && openGroup.titleId) {
+      const reset = window.confirm(
+        "Смотреть с первой серии. Сбросить историю просмотров? «ОК» — сбросить, «Отмена» — сохранить историю.",
+      );
+      if (reset) {
+        try {
+          await Library.ResetHistory(openGroup.titleId);
+          list = list.map((f) => ({
+            ...f,
+            watched: false,
+            positionMs: 0,
+            progressUpdatedAt: "",
+          }));
+          toast("История просмотров сброшена", "ok");
+        } catch (err) {
+          toast(errorText(err), "error");
+          return;
+        }
+      }
+    }
+    try {
+      await playNative(list, list[0], 0);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
+  };
+
+  const removeGroup = async () => {
+    if (!openGroup) return;
+    const folder = titleDir(openGroup.files[0].path);
+    const name = folder.split(/[\\/]/).pop() || folder;
+    if (
+      !window.confirm(
+        `Удалить папку «${name}» вместе со всеми файлами (${openGroup.files.length})? Это действие необратимо.`,
+      )
+    )
+      return;
+    try {
+      await Library.DeleteGroup(openGroup.files.map((f) => f.id));
+      setOpen(null);
+      files.reload();
+      toast("Папка удалена", "ok");
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
+  };
+
   const posterSrc = (
     g: Pick<(typeof groups)[number], "titleId" | "posterPath" | "posterFileId">,
   ) =>
@@ -130,10 +251,7 @@ export default function LibraryPage({
   };
 
   const removeFile = async (file: LocalFile) => {
-    if (
-      !window.confirm(`Удалить запись «${file.path}»${file.titleId ? "" : ""}?`)
-    )
-      return;
+    if (!window.confirm(`Удалить запись «${file.path}»?`)) return;
     try {
       await Library.DeleteFile(file.id, false);
       files.reload();
@@ -190,36 +308,7 @@ export default function LibraryPage({
         </div>
       </div>
 
-      {scan || scanning ? (
-        <div className="panel" style={{ marginBottom: 18 }}>
-          <div className="job-title" style={{ fontSize: 13 }}>
-            <Icon name="refresh" size={14} /> Сканирование{" "}
-            {scan ? `${scan.done} / ${scan.total}` : "…"}
-          </div>
-          {scan ? (
-            <div
-              className="list-sub"
-              style={{
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {scan.file}
-            </div>
-          ) : null}
-          <div className="bar" style={{ marginTop: 10 }}>
-            <span
-              style={{
-                width:
-                  scan && scan.total > 0
-                    ? `${(scan.done / scan.total) * 100}%`
-                    : "10%",
-              }}
-            />
-          </div>
-        </div>
-      ) : null}
+      {scanning ? <ScanPanel /> : null}
 
       {openGroup ? null : (
         <div className="panel" style={{ marginBottom: 20 }}>
@@ -274,10 +363,7 @@ export default function LibraryPage({
               <Icon name="chevronRight" size={14} /> Назад к карточкам
             </button>
           </div>
-          <div
-            className="inline"
-            style={{ gap: 16, alignItems: "center", marginBottom: 18 }}
-          >
+          <div className="inline library-head">
             <div
               className="poster-art"
               style={{ width: 96, aspectRatio: "2 / 3", flexShrink: 0 }}
@@ -311,21 +397,80 @@ export default function LibraryPage({
                         : "файлов"
                   }`,
                   formatBytes(openGroup.size),
+                  watchedCount > 0
+                    ? `просмотрено ${watchedCount} из ${openGroup.files.length}`
+                    : "",
                 ]
                   .filter(Boolean)
                   .join(" · ")}
               </div>
-              {openGroup.titleId ? (
+              <div
+                className="inline library-actions"
+                style={{ marginTop: 10, gap: 8, flexWrap: "wrap" }}
+              >
+                {openGroup.files.length > 0 ? (
+                  <button
+                    className="btn primary small"
+                    onClick={watchFromFirst}
+                    title="Смотреть с первой серии"
+                    aria-label="Смотреть с первой серии"
+                  >
+                    <Icon name="play" size={13} />{" "}
+                    <span className="btn-label">Смотреть с первой серии</span>
+                  </button>
+                ) : null}
+                {resumeFile ? (
+                  <button
+                    className="btn small"
+                    onClick={() =>
+                      openPlayer(resumeFile, resumeFile.positionMs)
+                    }
+                    title={`Продолжить · ${episodeLabel(resumeFile)} · ${formatDuration(resumeFile.positionMs)}`}
+                    aria-label="Продолжить с места остановки"
+                  >
+                    <Icon name="clock" size={13} />{" "}
+                    <span className="btn-label">
+                      Продолжить · {episodeLabel(resumeFile)} ·{" "}
+                      {formatDuration(resumeFile.positionMs)}
+                    </span>
+                  </button>
+                ) : null}
+                {openGroup.titleId && historyExists ? (
+                  <button
+                    className="btn ghost small"
+                    onClick={resetHistory}
+                    title="Сбросить историю просмотров"
+                    aria-label="Сбросить историю просмотров"
+                  >
+                    <Icon name="refresh" size={13} />{" "}
+                    <span className="btn-label">Сбросить историю</span>
+                  </button>
+                ) : null}
+                {openGroup.titleId ? (
+                  <button
+                    className="btn small"
+                    onClick={() =>
+                      navigate(
+                        `/title/${encodeURIComponent(openGroup.titleId)}`,
+                      )
+                    }
+                    title="Открыть в каталоге"
+                    aria-label="Открыть в каталоге"
+                  >
+                    <Icon name="external" size={13} />{" "}
+                    <span className="btn-label">Открыть в каталоге</span>
+                  </button>
+                ) : null}
                 <button
-                  className="btn small"
-                  style={{ marginTop: 10 }}
-                  onClick={() =>
-                    navigate(`/title/${encodeURIComponent(openGroup.titleId)}`)
-                  }
+                  className="btn danger small"
+                  onClick={removeGroup}
+                  title="Удалить файлы сериала вместе с папкой"
+                  aria-label="Удалить файлы сериала вместе с папкой"
                 >
-                  <Icon name="external" size={13} /> Открыть в каталоге
+                  <Icon name="trash" size={13} />{" "}
+                  <span className="btn-label">Удалить с папкой</span>
                 </button>
-              ) : null}
+              </div>
             </div>
           </div>
           <div className="rows">
@@ -334,37 +479,46 @@ export default function LibraryPage({
                 key={file.id}
                 className="list-row file-row"
                 style={{
-                  padding: "10px 12px",
+                  padding: "7px 10px",
                   borderBottom: "1px solid var(--line-soft)",
                   borderRadius: 0,
                 }}
               >
-                <div className="list-thumb" style={{ width: 54 }}>
-                  {file.titleId ? (
-                    <img
-                      src={`/thumb/${file.id}`}
-                      alt=""
-                      loading="lazy"
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).style.display = "none";
-                      }}
-                    />
-                  ) : (
-                    <div className="poster-fallback" style={{ fontSize: 18 }}>
-                      <Icon name="film" size={18} />
-                    </div>
-                  )}
-                </div>
+                <button
+                  className="file-play"
+                  title={
+                    file.positionMs > 0 && !file.watched
+                      ? `Продолжить с ${formatDuration(file.positionMs)}`
+                      : "Смотреть серию"
+                  }
+                  onClick={() =>
+                    openPlayer(
+                      file,
+                      !file.watched && file.positionMs > 0
+                        ? file.positionMs
+                        : 0,
+                    )
+                  }
+                  aria-label="Смотреть"
+                >
+                  <Icon name="play" size={16} />
+                </button>
                 <div style={{ minWidth: 0 }}>
                   <div className="list-title">
                     {file.titleName || file.path.split(/[\\/]/).pop()}
+                    {file.watched ? (
+                      <span className="file-watched" title="Просмотрено">
+                        <Icon name="check" size={12} />
+                      </span>
+                    ) : null}
                   </div>
                   <div className="list-sub">
                     {[
-                      file.season > 0
-                        ? `S${String(file.season).padStart(2, "0")}E${String(file.episode).padStart(2, "0")}`
-                        : "",
+                      episodeLabel(file),
                       file.durationMs ? formatDuration(file.durationMs) : "",
+                      !file.watched && file.positionMs > 0
+                        ? `остановились на ${formatDuration(file.positionMs)}`
+                        : "",
                       file.size ? formatBytes(file.size) : "",
                       file.width > 0 ? `${file.width}×${file.height}` : "",
                       file.vcodec,
@@ -381,10 +535,7 @@ export default function LibraryPage({
                     </div>
                   ) : null}
                 </div>
-                <div className="inline file-actions" style={{ gap: 6 }}>
-                  <button className="btn small" onClick={() => setPlayer(file)}>
-                    <Icon name="play" size={13} /> Смотреть
-                  </button>
+                <div className="inline file-actions" style={{ gap: 4 }}>
                   <button
                     className="btn icon ghost small"
                     title="Внешний плеер"
@@ -512,9 +663,46 @@ export default function LibraryPage({
           }}
         />
       ) : null}
-      {player ? (
-        <PlayerModal file={player} onClose={() => setPlayer(null)} />
+      {sync ? (
+        <SyncResultDialog result={sync} onClose={() => setSync(null)} />
       ) : null}
+    </div>
+  );
+}
+
+// Панель хода сканирования держит состояние scan:progress у себя: иначе
+// каждое событие (по одному на файл) перерисовывает всю сетку библиотеки.
+function ScanPanel() {
+  const [scan, setScan] = useState<ScanProgress | null>(null);
+  useEffect(() => on<ScanProgress>("scan:progress", (p) => setScan(p)), []);
+  return (
+    <div className="panel" style={{ marginBottom: 18 }}>
+      <div className="job-title" style={{ fontSize: 13 }}>
+        <Icon name="refresh" size={14} /> Сканирование{" "}
+        {scan ? `${scan.done} / ${scan.total}` : "…"}
+      </div>
+      {scan ? (
+        <div
+          className="list-sub"
+          style={{
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {scan.file}
+        </div>
+      ) : null}
+      <div className="bar" style={{ marginTop: 10 }}>
+        <span
+          style={{
+            width:
+              scan && scan.total > 0
+                ? `${(scan.done / scan.total) * 100}%`
+                : "10%",
+          }}
+        />
+      </div>
     </div>
   );
 }

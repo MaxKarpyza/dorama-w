@@ -9,55 +9,59 @@ import (
 	"doramaw/internal/models"
 )
 
-const fileCols = `id, path, title_id, season, episode, size, mtime, duration_ms, width, height,
-	vcodec, acodec, container, created_at, matched_by`
+// fileSelect joins the title and its episode progress so a library row knows
+// whether the episode was watched and where playback stopped.
+const fileSelect = `SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
+	f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at, f.matched_by,
+	COALESCE(t.name, ''), COALESCE(t.poster_path, ''),
+	COALESCE(p.watched, 0), COALESCE(p.position_ms, 0), COALESCE(p.progress_updated_at, '')
+	FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
+	LEFT JOIN episode_progress p ON p.title_id = f.title_id AND p.season = f.season AND p.episode = f.episode`
 
 func scanFile(row rowScanner) (models.LocalFile, int64, error) {
 	var f models.LocalFile
 	var mtime int64
+	var watched int
 	err := row.Scan(&f.ID, &f.Path, &f.TitleID, &f.Season, &f.Episode, &f.Size, &mtime,
 		&f.DurationMs, &f.Width, &f.Height, &f.VCodec, &f.ACodec, &f.Container, &f.CreatedAt,
-		&f.TitleName, &f.PosterPath)
+		&f.MatchedBy, &f.TitleName, &f.PosterPath, &watched, &f.PositionMs, &f.ProgressUpdatedAt)
+	f.Watched = watched != 0
 	return f, mtime, err
 }
 
 // UpsertLocalFile inserts or updates a file row keyed by path. It returns the row id.
+//
+// One statement, no read-before-write: a scan and a finishing download may
+// index the same path at once, and a separate SELECT would race on the insert.
+// A new row with a title gets matched_by="download" right away. An existing
+// row keeps matched_by and created_at; the scanner rewrites the former with
+// AttachLocalFile when it matches the file.
 func (s *Store) UpsertLocalFile(f models.LocalFile) (int64, error) {
 	var mtime int64
 	if info, err := os.Stat(f.Path); err == nil {
 		mtime = info.ModTime().Unix()
 		f.Size = info.Size()
 	}
-	var existing int64
-	err := s.db.QueryRow(`SELECT id FROM local_files WHERE path=?`, f.Path).Scan(&existing)
-	if errors.Is(err, sql.ErrNoRows) {
-		res, err := s.db.Exec(`INSERT INTO local_files(path,title_id,season,episode,size,mtime,duration_ms,
-			width,height,vcodec,acodec,container,created_at,matched_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			f.Path, f.TitleID, f.Season, f.Episode, f.Size, mtime, f.DurationMs, f.Width, f.Height,
-			f.VCodec, f.ACodec, f.Container, NowStamp(), f.TitleName)
-		if err != nil {
-			return 0, err
-		}
-		id, _ := res.LastInsertId()
-		if f.TitleID != "" {
-			_ = s.AttachLocalFile(id, f.TitleID, f.Season, f.Episode, "download")
-		}
-		return id, nil
+	matchedBy := f.TitleName
+	if f.TitleID != "" {
+		matchedBy = "download"
 	}
-	if err != nil {
-		return 0, err
-	}
-	_, err = s.db.Exec(`UPDATE local_files SET title_id=?, season=?, episode=?, size=?, mtime=?,
-		duration_ms=?, width=?, height=?, vcodec=?, acodec=?, container=? WHERE id=?`,
-		f.TitleID, f.Season, f.Episode, f.Size, mtime, f.DurationMs, f.Width, f.Height,
-		f.VCodec, f.ACodec, f.Container, existing)
-	return existing, err
+	var id int64
+	err := s.db.QueryRow(`INSERT INTO local_files(path,title_id,season,episode,size,mtime,duration_ms,
+		width,height,vcodec,acodec,container,created_at,matched_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(path) DO UPDATE SET
+			title_id=excluded.title_id, season=excluded.season, episode=excluded.episode,
+			size=excluded.size, mtime=excluded.mtime, duration_ms=excluded.duration_ms,
+			width=excluded.width, height=excluded.height, vcodec=excluded.vcodec,
+			acodec=excluded.acodec, container=excluded.container
+		RETURNING id`,
+		f.Path, f.TitleID, f.Season, f.Episode, f.Size, mtime, f.DurationMs, f.Width, f.Height,
+		f.VCodec, f.ACodec, f.Container, NowStamp(), matchedBy).Scan(&id)
+	return id, err
 }
 
 func (s *Store) LocalFiles() ([]models.LocalFile, error) {
-	rows, err := s.db.Query(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
-		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
+	rows, err := s.db.Query(fileSelect + `
 		ORDER BY f.created_at DESC, f.id DESC`)
 	if err != nil {
 		return nil, err
@@ -92,9 +96,7 @@ func itoa64(v int64) string {
 }
 
 func (s *Store) LocalFile(id int64) (*models.LocalFile, error) {
-	row := s.db.QueryRow(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
-		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.id=?`, id)
+	row := s.db.QueryRow(fileSelect+` WHERE f.id=?`, id)
 	f, _, err := scanFile(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -106,9 +108,7 @@ func (s *Store) LocalFile(id int64) (*models.LocalFile, error) {
 }
 
 func (s *Store) LocalFileByPath(path string) (*models.LocalFile, error) {
-	row := s.db.QueryRow(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
-		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id WHERE f.path=?`, path)
+	row := s.db.QueryRow(fileSelect+` WHERE f.path=?`, path)
 	f, _, err := scanFile(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -120,10 +120,8 @@ func (s *Store) LocalFileByPath(path string) (*models.LocalFile, error) {
 }
 
 func (s *Store) LocalFilesForTitle(titleID string) ([]models.LocalFile, error) {
-	rows, err := s.db.Query(`SELECT f.id, f.path, f.title_id, f.season, f.episode, f.size, f.mtime,
-		f.duration_ms, f.width, f.height, f.vcodec, f.acodec, f.container, f.created_at,
-		COALESCE(t.name, ''), COALESCE(t.poster_path, '') FROM local_files f LEFT JOIN titles t ON t.id = f.title_id
-		WHERE f.title_id=? ORDER BY f.season, f.episode`, titleID)
+	rows, err := s.db.Query(fileSelect+`
+		WHERE f.title_id=? ORDER BY f.season, f.episode, f.path`, titleID)
 	if err != nil {
 		return nil, err
 	}

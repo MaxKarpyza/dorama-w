@@ -5,8 +5,37 @@
 // @ts-ignore: Unused imports
 import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wailsio/runtime";
 
-export function MediaURL(fileID: number): $CancellablePromise<string> {
-    return $Call.ByID(4044141177, fileID);
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as models$0 from "../models/models.js";
+
+/**
+ * CloseNative закрывает встроенный плеер и возвращает сохранённые позиции.
+ */
+export function CloseNative(): $CancellablePromise<void> {
+    return $Call.ByID(1429996755);
+}
+
+/**
+ * NativeCommand выполняет команду управления: toggle, play, pause, seek,
+ * next, prev, rate, volume, subtitle_next, subtitle_off, audio_next.
+ */
+export function NativeCommand(action: string, value: number): $CancellablePromise<void> {
+    return $Call.ByID(2220757340, action, value);
+}
+
+/**
+ * NativeState возвращает текущее состояние встроенного плеера.
+ */
+export function NativeState(): $CancellablePromise<models$0.NativePlayerState> {
+    return $Call.ByID(3027337712);
+}
+
+/**
+ * OpenNative открывает встроенный плеер с плейлистом серий.
+ */
+export function OpenNative(playlistJSON: string): $CancellablePromise<void> {
+    return $Call.ByID(2973581279, playlistJSON);
 }
 
 export function OpenURL(url: string): $CancellablePromise<void> {
@@ -15,4 +44,18 @@ export function OpenURL(url: string): $CancellablePromise<void> {
 
 export function PlayExternal(fileID: number): $CancellablePromise<void> {
     return $Call.ByID(422035773, fileID);
+}
+
+/**
+ * SetNativeFullscreen переключает полноэкранный режим главного окна.
+ */
+export function SetNativeFullscreen(on: boolean): $CancellablePromise<void> {
+    return $Call.ByID(2839146718, on);
+}
+
+/**
+ * SetNativeRect задаёт положение и размер видео в CSS-пикселях окна.
+ */
+export function SetNativeRect(x: number, y: number, w: number, h: number): $CancellablePromise<void> {
+    return $Call.ByID(3158217001, x, y, w, h);
 }

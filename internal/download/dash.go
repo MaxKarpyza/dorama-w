@@ -329,10 +329,17 @@ func (d *dashDoc) pickAudio(id string) (dashRep, bool) {
 			}
 		}
 	}
+	// Two passes: a Russian track wins over any bitrate, otherwise the widest
+	// band does. The result must not depend on the order in the MPD.
+	for _, r := range d.Audio {
+		if r.Lang == "ru" {
+			return r, true
+		}
+	}
 	best := dashRep{}
 	found := false
 	for _, r := range d.Audio {
-		if !found || (r.Lang == "ru" && best.Lang != "ru") || r.Bandwidth > best.Bandwidth {
+		if !found || r.Bandwidth > best.Bandwidth {
 			best = r
 			found = true
 		}
@@ -402,14 +409,19 @@ func (m *Manager) runDASH(ctx context.Context, job *models.Job, c *counters, wor
 		hasAudio = false
 	}
 
-	c.segTotal.Store(int32(len(videoRep.Segments)))
+	// The total is set once for both tracks, so progress does not drop when
+	// the audio pass starts.
+	segTotal := len(videoRep.Segments)
+	if hasAudio {
+		segTotal += len(audioRep.Segments)
+	}
+	c.segTotal.Store(int32(segTotal))
 	videoPath := filepath.Join(workDir, "video.part")
 	if err := m.downloadDASHRep(ctx, job, videoRep, filepath.Join(workDir, "v"), videoPath, c); err != nil {
 		return nil, err
 	}
 	res := &produced{VideoPath: videoPath, FMP4: true}
 	if hasAudio {
-		c.segTotal.Add(int32(len(audioRep.Segments)))
 		audioPath := filepath.Join(workDir, "audio.part")
 		if err := m.downloadDASHRep(ctx, job, audioRep, filepath.Join(workDir, "a"), audioPath, c); err != nil {
 			return nil, err

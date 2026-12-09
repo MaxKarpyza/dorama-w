@@ -60,25 +60,26 @@ type SortOption struct {
 }
 
 type Title struct {
-	ID           string   `json:"id"`
-	Provider     string   `json:"provider"`
-	Name         string   `json:"name"`
-	OriginalName string   `json:"originalName"`
-	Overview     string   `json:"overview"`
-	PosterPath   string   `json:"posterPath"`
-	BackdropPath string   `json:"backdropPath"`
-	FirstAirDate string   `json:"firstAirDate"`
-	LastAirDate  string   `json:"lastAirDate"`
-	Status       string   `json:"status"`
-	Countries    []string `json:"countries"`
-	Genres       []Genre  `json:"genres"`
-	Adult        bool     `json:"adult"`
-	VoteAverage  float64  `json:"voteAverage"`
-	VoteCount    int      `json:"voteCount"`
-	Seasons      int      `json:"seasons"`
-	Episodes     int      `json:"episodes"`
-	Year         int      `json:"year"`
-	Kind         string   `json:"kind"` // movie | series | miniseries
+	ID            string   `json:"id"`
+	Provider      string   `json:"provider"`
+	Name          string   `json:"name"`
+	OriginalName  string   `json:"originalName"`
+	Overview      string   `json:"overview"`
+	PosterPath    string   `json:"posterPath"`
+	BackdropPath  string   `json:"backdropPath"`
+	FirstAirDate  string   `json:"firstAirDate"`
+	LastAirDate   string   `json:"lastAirDate"`
+	Status        string   `json:"status"`
+	Countries     []string `json:"countries"`
+	Genres        []Genre  `json:"genres"`
+	Adult         bool     `json:"adult"`
+	VoteAverage   float64  `json:"voteAverage"`
+	VoteCount     int      `json:"voteCount"`
+	Seasons       int      `json:"seasons"`
+	Episodes      int      `json:"episodes"`
+	AiredEpisodes int      `json:"airedEpisodes"` // сколько серий уже вышло
+	Year          int      `json:"year"`
+	Kind          string   `json:"kind"` // movie | series | miniseries
 }
 
 type Page struct {
@@ -105,6 +106,9 @@ type ProviderInfo struct {
 	ID     string `json:"id"`   // provider id, e.g. adrama
 	Name   string `json:"name"` // human readable
 	Notice string `json:"notice"`
+	// APIHost — адрес сервера каталога, выбранный при поиске (без схемы);
+	// пусто, пока сервер не найден.
+	APIHost string `json:"apiHost"`
 }
 
 type SeasonSummary struct {
@@ -171,6 +175,10 @@ type TitleDetails struct {
 	Schedule []EpisodeAir `json:"schedule"`
 	// PosterLarge — постер в полном разрешении: в списках приходит уменьшенный.
 	PosterLarge string `json:"posterLarge"`
+	// Gallery — кадры из сериала (средний размер), GalleryLarge — оригиналы.
+	// Пусто, если источник не отдал галерею.
+	Gallery      []string `json:"gallery"`
+	GalleryLarge []string `json:"galleryLarge"`
 }
 
 // EpisodeAir — запланированная дата выхода одной серии.
@@ -252,21 +260,11 @@ type DiscoverQuery struct {
 	Page         int      `json:"page"`
 	Query        string   `json:"query"`
 	IncludeAdult bool     `json:"includeAdult"`
-	Kind         string   `json:"kind"` // "" | movie | series | miniseries
+	Kind         string   `json:"kind"`     // "" | movie | series | miniseries
+	Provider     string   `json:"provider"` // id каталога; пусто — активный
 }
 
 // Library
-
-type LibraryEntry struct {
-	TitleID   string `json:"titleId"`
-	Status    string `json:"status"` // planned | watching | completed | paused | dropped
-	Rating    int    `json:"rating"` // 0..10
-	Favorite  bool   `json:"favorite"`
-	Note      string `json:"note"`
-	AddedAt   string `json:"addedAt"`
-	UpdatedAt string `json:"updatedAt"`
-	Title     *Title `json:"title,omitempty"`
-}
 
 type Progress struct {
 	TitleID         string `json:"titleId"`
@@ -319,6 +317,14 @@ type LocalFile struct {
 	Container  string `json:"container"`
 	CreatedAt  string `json:"createdAt"`
 	ThumbURL   string `json:"thumbUrl"`
+	// Watched и PositionMs берутся из episode_progress того же тайтла и серии:
+	// по ним библиотека выбирает, с чего продолжить просмотр.
+	Watched           bool   `json:"watched"`
+	PositionMs        int64  `json:"positionMs"`
+	ProgressUpdatedAt string `json:"progressUpdatedAt"`
+	// MatchedBy — источник привязки: "" | "auto" | "download" | "manual" |
+	// "fuzzy" ( автоподбор после скана) | "detached" (пользователь отвязал).
+	MatchedBy string `json:"matchedBy"`
 }
 
 type ScanResult struct {
@@ -337,6 +343,35 @@ type ScanProgress struct {
 
 type LibraryChanged struct {
 	TitleID string `json:"titleId"`
+}
+
+// LibrarySyncItem — один найденный в каталоге сторонний сериал библиотеки.
+type LibrarySyncItem struct {
+	// Folder — папка (или имя группы) локального сериала; Name — имя, по
+	// которому искали в каталоге.
+	Folder    string  `json:"folder"`
+	Name      string  `json:"name"`
+	TitleID   string  `json:"titleId"`
+	TitleName string  `json:"titleName"`
+	Poster    string  `json:"poster"`
+	Score     float64 `json:"score"` // нечёткое совпадение имён, 0..1
+	// Эпизоды каталога и их покрытие локальными файлами. EpisodesChecked
+	// ложен, если список серий каталога не удалось получить.
+	EpisodesChecked bool     `json:"episodesChecked"`
+	EpisodesTotal   int      `json:"episodesTotal"`
+	EpisodesPresent int      `json:"episodesPresent"`
+	EpisodesMissing int      `json:"episodesMissing"`
+	MissingEpisodes []string `json:"missingEpisodes"` // «S02E05», до 12 штук
+	Attached        int      `json:"attached"`        // привязанных файлов
+}
+
+// LibrarySyncResult — итог автопрохода синхронизации библиотеки с каталогом
+// после сканирования. Событие «library:sync».
+type LibrarySyncResult struct {
+	RunAt   string            `json:"runAt"`
+	Groups  int               `json:"groups"`  // проверенных групп
+	Matched int               `json:"matched"` // найденных совпадений ≥ порога
+	Items   []LibrarySyncItem `json:"items"`
 }
 
 // FolderEntry is a directory row of the in-app folder browser.
@@ -463,4 +498,27 @@ type DirMoveProgress struct {
 	Done  int    `json:"done"`
 	Total int    `json:"total"`
 	Error string `json:"error,omitempty"`
+}
+
+// NativeTrack — аудио- или субтитровая дорожка встроенного плеера.
+type NativeTrack struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// NativePlayerState — снимок встроенного плеера для HTML-управления.
+type NativePlayerState struct {
+	Open       bool          `json:"open"`
+	Index      int           `json:"index"`
+	Title      string        `json:"title"`
+	PositionMs int64         `json:"positionMs"`
+	DurationMs int64         `json:"durationMs"`
+	Paused     bool          `json:"paused"`
+	Ended      bool          `json:"ended"`
+	Rate       float64       `json:"rate"`
+	Volume     int           `json:"volume"`
+	Subtitle   string        `json:"subtitle"`
+	Audio      string        `json:"audio"`
+	Subtitles  []NativeTrack `json:"subtitles"`
+	Audios     []NativeTrack `json:"audios"`
 }

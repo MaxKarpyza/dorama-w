@@ -24,7 +24,7 @@ func newFinalizeManager(t *testing.T, outDir string) *Manager {
 
 func TestTargetPath(t *testing.T) {
 	got := TargetPath(`C:\videos`, "Мрачный любовник", 1, 3)
-	want := filepath.Join(`C:\videos`, "Мрачный любовник", "Мрачный любовник - Серия 03.mp4")
+	want := filepath.Join(`C:\videos`, "Мрачный любовник", "Сезон 1", "Мрачный любовник - Серия 03.mp4")
 	if got != want {
 		t.Fatalf("got %q, want %q", got, want)
 	}
@@ -59,7 +59,7 @@ func TestFinalizeConflictModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(outDir, "Тест", "Тест - Серия 01.mp4")
+	want := filepath.Join(outDir, "Тест", "Сезон 1", "Тест - Серия 01.mp4")
 	if path != want {
 		t.Fatalf("got %q, want %q", path, want)
 	}
@@ -70,7 +70,7 @@ func TestFinalizeConflictModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != filepath.Join(outDir, "Тест", "Тест - Серия 01 (2).mp4") {
+	if path != filepath.Join(outDir, "Тест", "Сезон 1", "Тест - Серия 01 (2).mp4") {
 		t.Fatalf("number mode: %q", path)
 	}
 	if _, err := os.Stat(want); err != nil {
@@ -89,7 +89,7 @@ func TestFinalizeConflictModes(t *testing.T) {
 	if raw, err := os.ReadFile(want); err != nil || string(raw) != "video-bytes" {
 		t.Fatalf("overwrite content: %q err=%v", raw, err)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "Тест", "Тест - Серия 01 (2).mp4")); err != nil {
+	if _, err := os.Stat(filepath.Join(outDir, "Тест", "Сезон 1", "Тест - Серия 01 (2).mp4")); err != nil {
 		t.Fatalf("файл (2) пропал после перезаписи: %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestFinalizeConflictModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if path != filepath.Join(outDir, "Тест", "Тест - Серия 01 [MikaSalidle].mp4") {
+	if path != filepath.Join(outDir, "Тест", "Сезон 1", "Тест - Серия 01 [MikaSalidle].mp4") {
 		t.Fatalf("translation mode: %q", path)
 	}
 }

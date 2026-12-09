@@ -40,18 +40,6 @@ func (s *Store) CreateJob(j models.Job) error {
 	return err
 }
 
-func (s *Store) UpdateJob(j models.Job) error {
-	variantJSON, _ := json.Marshal(j.Variant)
-	_, err := s.db.Exec(`UPDATE download_jobs SET status=?, error=?, bytes_done=?, bytes_total=?,
-		speed_bps=?, segments_done=?, segments_total=?, output_path=?, title_id=?, title_name=?,
-		season=?, episode=?, label=?, kind=?, variant_id=?, variant_json=?, proxy=?, updated_at=?,
-		translation=?, conflict=? WHERE id=?`,
-		j.Status, j.Error, j.BytesDone, j.BytesTotal, j.SpeedBps, j.SegmentsDone, j.SegmentsTotal,
-		j.OutputPath, j.TitleID, j.TitleName, j.Season, j.Episode, j.Label, j.Kind, j.VariantID,
-		string(variantJSON), j.Proxy, NowStamp(), j.Translation, j.Conflict, j.ID)
-	return err
-}
-
 func (s *Store) SetJobStatus(id, status, errMsg string) error {
 	_, err := s.db.Exec(`UPDATE download_jobs SET status=?, error=?, updated_at=? WHERE id=?`,
 		status, errMsg, NowStamp(), id)
@@ -124,12 +112,20 @@ func (s *Store) UnfinishedJobs() ([]models.Job, error) {
 	return out, rows.Err()
 }
 
+// DeleteJob removes a job together with its segments in one transaction.
 func (s *Store) DeleteJob(id string) error {
-	if _, err := s.db.Exec(`DELETE FROM download_segments WHERE job_id=?`, id); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`DELETE FROM download_jobs WHERE id=?`, id)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM download_segments WHERE job_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM download_jobs WHERE id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type Segment struct {
@@ -189,11 +185,6 @@ func (s *Store) Segments(jobID string) ([]Segment, error) {
 func (s *Store) MarkSegment(jobID string, index int, status string, bytes int64) error {
 	_, err := s.db.Exec(`UPDATE download_segments SET status=?, bytes=? WHERE job_id=? AND idx=?`,
 		status, bytes, jobID, index)
-	return err
-}
-
-func (s *Store) ResetSegments(jobID string) error {
-	_, err := s.db.Exec(`UPDATE download_segments SET status='pending' WHERE job_id=?`, jobID)
 	return err
 }
 

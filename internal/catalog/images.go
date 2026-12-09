@@ -9,6 +9,7 @@ import (
 	"html"
 	"image/jpeg"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	"github.com/dlecorfec/progjpeg"
+
+	"doramaw/internal/adrama"
 )
 
 // Images serves catalog artwork through the local asset server: posters and
@@ -26,13 +29,51 @@ type Images struct {
 	dir    string
 	maxMB  func() int
 	client *http.Client
+	// direct — тот же клиент с проверкой IP при соединении (см. directClient);
+	// nil, когда транспорт не позволяет её поставить.
+	direct *http.Client
 	mu     sync.Mutex
 	lastGC time.Time
 }
 
 func NewImages(dir string, maxMB func() int, hc *http.Client) *Images {
 	_ = os.MkdirAll(dir, 0o755)
-	return &Images{dir: dir, maxMB: maxMB, client: hc}
+	return &Images{dir: dir, maxMB: maxMB, client: hc, direct: directClient(hc)}
+}
+
+// directClient copies hc with a dialer that refuses local networks by the IP
+// actually connected to. HostAllowed checks only the name, so a public name
+// resolving to 127.0.0.1 (DNS rebinding, e.g. 127.0.0.1.nip.io) would pass it.
+func directClient(hc *http.Client) *http.Client {
+	base, ok := hc.Transport.(*http.Transport)
+	if !ok {
+		return nil
+	}
+	tr := base.Clone()
+	dial := tr.DialContext
+	if dial == nil {
+		d := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+		dial = d.DialContext
+	}
+	tr.DialContext = adrama.GuardDial(dial)
+	c := *hc
+	c.Transport = tr
+	return &c
+}
+
+// remoteClient picks the client for an artwork request. A request that goes
+// through a configured proxy uses the shared client: the proxy does the
+// resolving, and the dial-time check would only see the proxy's own address.
+func (i *Images) remoteClient(req *http.Request) *http.Client {
+	if i.direct == nil {
+		return i.client
+	}
+	if tr, ok := i.client.Transport.(*http.Transport); ok && tr.Proxy != nil {
+		if proxy, err := tr.Proxy(req); err == nil && proxy != nil {
+			return i.client
+		}
+	}
+	return i.direct
 }
 
 var imageSizes = map[string]bool{
@@ -67,12 +108,18 @@ func (i *Images) serveTMDB(w http.ResponseWriter, r *http.Request, size, src str
 	name := hex.EncodeToString(sum[:]) + ext
 	path := filepath.Join(i.dir, name)
 
-	if f, err := os.Open(path); err == nil {
-		defer f.Close()
-		if info, err := f.Stat(); err == nil {
-			w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
-			http.ServeContent(w, r, name, info.ModTime(), f)
-			return
+	// Кэшируются только миниатюры: полноразмерную картинку при просмотре
+	// каждый раз тянем из сети, а не держим на диске.
+	cacheable := size != "original"
+
+	if cacheable {
+		if f, err := os.Open(path); err == nil {
+			defer f.Close()
+			if info, err := f.Stat(); err == nil {
+				w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+				http.ServeContent(w, r, name, info.ModTime(), f)
+				return
+			}
 		}
 	}
 
@@ -100,7 +147,69 @@ func (i *Images) serveTMDB(w http.ResponseWriter, r *http.Request, size, src str
 		writePlaceholder(w, "?")
 		return
 	}
-	body = asProgressive(body)
+	if cacheable {
+		body = asProgressive(body)
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, body, 0o644); err == nil {
+			_ = os.Rename(tmp, path)
+		}
+	}
+	w.Header().Set("Content-Type", http.DetectContentType(body))
+	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	_, _ = w.Write(body)
+	if cacheable {
+		i.maybeGC()
+	}
+}
+
+// ServeRemote caches an absolute artwork URL (the ADrama CDN) on disk and
+// serves it. Only thumbnails go through it: the lightbox loads full-size
+// originals directly from the CDN and never stores them locally.
+func (i *Images) ServeRemote(w http.ResponseWriter, r *http.Request, size, rawURL string) bool {
+	if size == "" || size == "original" || rawURL == "" || !imageSizes[size] {
+		return false
+	}
+	if !adrama.HostAllowed(rawURL) {
+		return false
+	}
+	// Удалённый URL уже указывает на конкретный размер, поэтому ключ кэша —
+	// сам URL: один файл на миниатюру, сколько бы мест её ни запрашивало.
+	sum := sha1.Sum([]byte(rawURL))
+	path := filepath.Join(i.dir, hex.EncodeToString(sum[:])+".img")
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		if info, err := f.Stat(); err == nil && info.Size() > 0 {
+			w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+			// У файла нет расширения — ServeContent сам определит тип по содержимому.
+			http.ServeContent(w, r, "image", info.ModTime(), f)
+			return true
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		writePlaceholder(w, "?")
+		return true
+	}
+	req.Header.Set("User-Agent", "DoramaW/0.1")
+	req.Header.Set("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+	resp, err := i.remoteClient(req).Do(req)
+	if err != nil {
+		writePlaceholder(w, "?")
+		return true
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		writePlaceholder(w, "?")
+		return true
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 25<<20))
+	if err != nil || len(body) == 0 {
+		writePlaceholder(w, "?")
+		return true
+	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, body, 0o644); err == nil {
 		_ = os.Rename(tmp, path)
@@ -109,6 +218,7 @@ func (i *Images) serveTMDB(w http.ResponseWriter, r *http.Request, size, src str
 	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
 	_, _ = w.Write(body)
 	i.maybeGC()
+	return true
 }
 
 // maybeGC evicts the oldest artwork when the cache grows beyond its budget.
@@ -215,7 +325,9 @@ func writePosterSVG(w http.ResponseWriter, letter, seed string) {
 <text x="46" y="96" font-family="Segoe UI, Arial, sans-serif" font-size="22" letter-spacing="6"
  fill="#ffffff" opacity="0.55">DORAMAW</text>
 </svg>`, hue, hue2, hue, hue, hue, hue2, hue, letter)
+	// Заглушку нельзя кэшировать: иначе разовый сбой загрузки (обрыв сети,
+	// лимит CDN) прилипает в HTTP-кэше вебвью на недели и переживает рестарт.
 	w.Header().Set("Content-Type", "image/svg+xml")
-	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, svg)
 }

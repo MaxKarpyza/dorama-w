@@ -34,7 +34,15 @@ func TargetPath(downloadDir, titleName string, season, episode int) string {
 	if name := sanitizeName(titleName); name != "" {
 		dir = filepath.Join(downloadDir, name)
 	}
-	return filepath.Join(dir, EpisodeFileName(titleName, season, episode))
+	return filepath.Join(seasonDir(dir, season), EpisodeFileName(titleName, season, episode))
+}
+
+// seasonDir returns the per-season subfolder of a title folder.
+func seasonDir(titleDir string, season int) string {
+	if season <= 0 {
+		return titleDir
+	}
+	return filepath.Join(titleDir, fmt.Sprintf("Сезон %d", season))
 }
 
 // finalize remuxes the downloaded parts into a single MP4 in the downloads folder.
@@ -48,6 +56,7 @@ func (m *Manager) finalize(ctx context.Context, job *models.Job, p *produced, wo
 	if job.TitleName != "" {
 		outDir = filepath.Join(outDir, sanitizeName(job.TitleName))
 	}
+	outDir = seasonDir(outDir, job.Season)
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return "", err
 	}
@@ -64,11 +73,21 @@ func (m *Manager) finalize(ctx context.Context, job *models.Job, p *produced, wo
 	finalPath := filepath.Join(outDir, base+".mp4")
 	switch job.Conflict {
 	case "overwrite":
-		// Replace the existing video and drop its stale subtitles.
-		if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
+		// Replace the existing video and drop its stale subtitles. The new file
+		// is moved next to the old one first, so a failed move keeps the old copy.
+		staged := finalPath + ".part"
+		if err := moveFile(p.VideoPath, staged); err != nil {
 			return "", err
 		}
 		_ = os.Remove(strings.TrimSuffix(finalPath, filepath.Ext(finalPath)) + ".vtt")
+		if err := os.Remove(finalPath); err != nil && !os.IsNotExist(err) {
+			_ = os.Remove(staged)
+			return "", err
+		}
+		if err := os.Rename(staged, finalPath); err != nil {
+			return "", fmt.Errorf("не удалось заменить файл (новая копия: %s): %w", staged, err)
+		}
+		p.VideoPath = finalPath
 	case "translation":
 		if t := sanitizeName(job.Translation); t != "" {
 			finalPath = uniquePath(filepath.Join(outDir, base+" ["+t+"].mp4"))

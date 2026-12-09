@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -52,6 +51,9 @@ type anubisChallenge struct {
 func (r *Resolver) resolveRezka(ctx context.Context, apiURL, proxy string) ([]Media, error) {
 	u, err := url.Parse(apiURL)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.checkTarget(apiURL); err != nil {
 		return nil, err
 	}
 	origin := kodikOrigin(u)
@@ -136,8 +138,16 @@ func (r *Resolver) solveAnubis(ctx context.Context, client *http.Client, origin 
 		return errors.New("resolver: rezka пустая проверка")
 	}
 
-	prefix := strings.Repeat("0", maxInt(ch.Rules.Difficulty, 1))
-	nonce, hash := solvePoW(ch.Challenge.RandomData, prefix)
+	// Сложность присылает сама страница: выше 6 шестнадцатеричных нулей
+	// (16^6 попыток в среднем) проверка не решается, чтобы не занять CPU.
+	if ch.Rules.Difficulty > maxAnubisDifficulty {
+		return fmt.Errorf("resolver: rezka сложность проверки %d слишком высока", ch.Rules.Difficulty)
+	}
+	prefix := strings.Repeat("0", max(ch.Rules.Difficulty, 1))
+	nonce, hash, err := solvePoW(ctx, ch.Challenge.RandomData, prefix)
+	if err != nil {
+		return err
+	}
 
 	q := url.Values{}
 	q.Set("id", ch.Challenge.ID)
@@ -164,22 +174,29 @@ func (r *Resolver) solveAnubis(ctx context.Context, client *http.Client, origin 
 	return nil
 }
 
-// solvePoW finds a nonce whose sha256 starts with prefix.
-func solvePoW(data, prefix string) (int, string) {
-	for nonce := 0; ; nonce++ {
+const (
+	maxAnubisDifficulty = 6
+	// powNonceCap ограничивает перебор: вчетверо больше среднего для
+	// максимальной сложности (16^6), так что даже неудачный поиск конечен.
+	powNonceCap = 1 << 26
+)
+
+// solvePoW finds a nonce whose sha256 starts with prefix. The search stops on
+// ctx cancellation and at powNonceCap.
+func solvePoW(ctx context.Context, data, prefix string) (int, string, error) {
+	for nonce := 0; nonce < powNonceCap; nonce++ {
+		if nonce&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, "", err
+			}
+		}
 		sum := sha256.Sum256([]byte(data + strconv.Itoa(nonce)))
 		h := hex.EncodeToString(sum[:])
 		if strings.HasPrefix(h, prefix) {
-			return nonce, h
+			return nonce, h, nil
 		}
 	}
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
+	return 0, "", errors.New("resolver: rezka проверка не решена")
 }
 
 func rezkaParse(body []byte, origin, ua, proxy string) ([]Media, error) {
@@ -216,5 +233,3 @@ func rezkaParse(body []byte, origin, ua, proxy string) ([]Media, error) {
 	}
 	return out, nil
 }
-
-var _ = sync.Mutex{}

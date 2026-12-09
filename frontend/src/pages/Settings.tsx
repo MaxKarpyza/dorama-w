@@ -9,7 +9,7 @@ type DirMoveProgress = {
 };
 import { useApp } from "../context";
 import { Icon, useToast } from "../components";
-import { isAndroid, pickFolder } from "../platform";
+import { applyTheme, isAndroid, pickFolder } from "../platform";
 
 const THEMES = [
   { value: "system", label: "Как в системе" },
@@ -274,12 +274,7 @@ export default function SettingsPage() {
               value={form.theme}
               onChange={(e) => {
                 patch({ theme: e.target.value });
-                document.documentElement.dataset.theme =
-                  e.target.value === "system"
-                    ? window.matchMedia("(prefers-color-scheme: dark)").matches
-                      ? "dark"
-                      : "light"
-                    : e.target.value;
+                applyTheme(e.target.value);
               }}
             >
               {THEMES.map((t) => (
@@ -319,18 +314,24 @@ export default function SettingsPage() {
                       ? await pickFolder("Папка загрузок")
                       : await Downloads.PickDownloadDir();
                     if (!dir) return;
-                    const current = android
-                      ? await SettingsApi.Save({
-                          ...(await SettingsApi.Get()),
-                          downloadDir: dir,
-                        })
-                      : await SettingsApi.Get();
-                    setForm({
-                      ...current,
-                      libraryFolders: current.libraryFolders ?? [],
-                    });
-                    setDirty(false);
-                    await refresh();
+                    // Меняется только папка загрузок: несохранённые правки
+                    // остальных полей формы не теряются.
+                    patch({ downloadDir: dir });
+                    if (android) {
+                      // На Android папку нужно записать сразу — иначе
+                      // загрузки пойдут в старую.
+                      const saved = await SettingsApi.Save({
+                        ...form,
+                        libraryFolders: form.libraryFolders ?? [],
+                        downloadDir: dir,
+                      });
+                      setForm({
+                        ...saved,
+                        libraryFolders: saved.libraryFolders ?? [],
+                      });
+                      setDirty(false);
+                      await refresh();
+                    }
                   } catch (err) {
                     toast(errorText(err), "error");
                   }

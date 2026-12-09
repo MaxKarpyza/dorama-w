@@ -7,7 +7,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"sync"
 	"time"
@@ -149,5 +148,3 @@ func deviceToken(did string) (string, error) {
 
 // deviceFlags mirrors the native anti-tamper result for a non-modified install.
 const deviceFlags = 8
-
-var _ = pem.Decode

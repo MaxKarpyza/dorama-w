@@ -3,7 +3,6 @@
 package app
 
 import (
-	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -72,11 +71,4 @@ func openPath(target string) error {
 		return nil
 	}
 	return errors.New("на Android откройте папку в проводнике: " + target)
-}
-
-// mediaURL returns the URL the webview uses to play a local file. The Java
-// bridge serves it from disk with HTTP Range support, while the Go asset
-// handler would load the whole file into memory.
-func mediaURL(fileID int64, absPath string) string {
-	return "/__file/" + base64.RawURLEncoding.EncodeToString([]byte(absPath))
 }

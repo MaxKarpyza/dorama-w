@@ -25,13 +25,17 @@ type counters struct {
 	speed      atomic.Int64
 }
 
-func (c *counters) reset() {
-	c.bytesDone.Store(0)
-	c.bytesTotal.Store(0)
-	c.segDone.Store(0)
-	c.segTotal.Store(0)
-	c.speed.Store(0)
+// sourceTimeoutError marks an expired deadline of a source probe, so it is
+// reported as a failure instead of a silent pause.
+type sourceTimeoutError struct {
+	Err error
 }
+
+func (e *sourceTimeoutError) Error() string {
+	return "источник не ответил за отведённое время: " + e.Err.Error()
+}
+
+func (e *sourceTimeoutError) Unwrap() error { return e.Err }
 
 type httpStatusError struct {
 	Code int
@@ -116,6 +120,29 @@ func (h *httpDoer) get(ctx context.Context, url string, headers map[string]strin
 		return nil, &httpStatusError{Code: resp.StatusCode, URL: url}
 	}
 	return resp, nil
+}
+
+// getRange is get with a byte-range request; the per-source headers are applied
+// before Range, as in every other request of the doer.
+func (h *httpDoer) getRange(ctx context.Context, url string, rangeStart, rangeEnd int64) (*http.Response, error) {
+	headers := map[string]string{}
+	if rangeStart >= 0 && rangeEnd >= rangeStart {
+		headers["Range"] = fmt.Sprintf("bytes=%d-%d", rangeStart, rangeEnd)
+	}
+	return h.get(ctx, url, headers)
+}
+
+// readAllLimited reads at most limit bytes; a larger body is an error rather
+// than a silently truncated segment.
+func readAllLimited(r io.Reader, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("ответ больше %d МБ", limit>>20)
+	}
+	return data, nil
 }
 
 func (h *httpDoer) fetchBytes(ctx context.Context, url string, headers map[string]string, limit int64) ([]byte, error) {
@@ -231,6 +258,12 @@ func sanitizeName(s string) string {
 	out = strings.Trim(out, " .")
 	if out == "" {
 		out = "video"
+	}
+	// Windows refuses to create files and folders with device names.
+	switch strings.ToUpper(out) {
+	case "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		out += "_"
 	}
 	runes := []rune(out)
 	if len(runes) > 90 {

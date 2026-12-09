@@ -8,147 +8,30 @@ import (
 	"doramaw/internal/models"
 )
 
-func (s *Store) GetEntry(titleID string) (*models.LibraryEntry, error) {
-	row := s.db.QueryRow(`SELECT title_id, status, rating, favorite, note, added_at, updated_at
-		FROM library_entries WHERE title_id=?`, titleID)
-	e, err := scanEntry(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if t, _ := s.GetTitle(titleID); t != nil {
-		e.Title = t
-	}
-	return &e, nil
-}
-
-func scanEntry(row rowScanner) (models.LibraryEntry, error) {
-	var e models.LibraryEntry
-	var fav int
-	err := row.Scan(&e.TitleID, &e.Status, &e.Rating, &fav, &e.Note, &e.AddedAt, &e.UpdatedAt)
-	e.Favorite = fav != 0
-	return e, err
-}
-
-func (s *Store) Entries() ([]models.LibraryEntry, error) {
-	rows, err := s.db.Query(`SELECT title_id, status, rating, favorite, note, added_at, updated_at
-		FROM library_entries ORDER BY updated_at DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []models.LibraryEntry{}
-	ids := []string{}
-	for rows.Next() {
-		e, err := scanEntry(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-		ids = append(ids, e.TitleID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	titles, err := s.TitlesByIDs(ids)
-	if err != nil {
-		return nil, err
-	}
-	for i := range out {
-		if t, ok := titles[out[i].TitleID]; ok {
-			tt := t
-			out[i].Title = &tt
-		}
-	}
-	return out, nil
-}
-
-func (s *Store) ensureEntry(titleID string) error {
-	now := NowStamp()
-	_, err := s.db.Exec(`INSERT INTO library_entries(title_id,status,rating,favorite,note,added_at,updated_at)
-		VALUES(?, 'planned', 0, 0, '', ?, ?)
-		ON CONFLICT(title_id) DO NOTHING`, titleID, now, now)
-	return err
-}
-
-func (s *Store) SetStatus(titleID, status string) (*models.LibraryEntry, error) {
-	if err := s.ensureEntry(titleID); err != nil {
-		return nil, err
-	}
-	_, err := s.db.Exec(`UPDATE library_entries SET status=?, updated_at=? WHERE title_id=?`,
-		status, NowStamp(), titleID)
-	if err != nil {
-		return nil, err
-	}
-	return s.GetEntry(titleID)
-}
-
-func (s *Store) SetRating(titleID string, rating int) (*models.LibraryEntry, error) {
-	if rating < 0 {
-		rating = 0
-	}
-	if rating > 10 {
-		rating = 10
-	}
-	if err := s.ensureEntry(titleID); err != nil {
-		return nil, err
-	}
-	_, err := s.db.Exec(`UPDATE library_entries SET rating=?, updated_at=? WHERE title_id=?`,
-		rating, NowStamp(), titleID)
-	if err != nil {
-		return nil, err
-	}
-	return s.GetEntry(titleID)
-}
-
-func (s *Store) SetNote(titleID, note string) (*models.LibraryEntry, error) {
-	if err := s.ensureEntry(titleID); err != nil {
-		return nil, err
-	}
-	_, err := s.db.Exec(`UPDATE library_entries SET note=?, updated_at=? WHERE title_id=?`,
-		note, NowStamp(), titleID)
-	if err != nil {
-		return nil, err
-	}
-	return s.GetEntry(titleID)
-}
-
-func (s *Store) ToggleFavorite(titleID string) (*models.LibraryEntry, error) {
-	if err := s.ensureEntry(titleID); err != nil {
-		return nil, err
-	}
-	_, err := s.db.Exec(`UPDATE library_entries SET favorite = 1 - favorite, updated_at=? WHERE title_id=?`,
-		NowStamp(), titleID)
-	if err != nil {
-		return nil, err
-	}
-	return s.GetEntry(titleID)
-}
-
-func (s *Store) RemoveEntry(titleID string) error {
-	_, err := s.db.Exec(`DELETE FROM library_entries WHERE title_id=?`, titleID)
-	return err
-}
-
 func (s *Store) MarkEpisode(titleID string, season, episode int, watched bool) error {
 	watchedAt := ""
 	if watched {
 		watchedAt = NowStamp()
 	}
-	_, err := s.db.Exec(`INSERT INTO episode_progress(title_id,season,episode,watched,position_ms,duration_ms,watched_at)
-		VALUES(?,?,?,?,0,0,?)
+	_, err := s.db.Exec(`INSERT INTO episode_progress(title_id,season,episode,watched,position_ms,duration_ms,watched_at,progress_updated_at)
+		VALUES(?,?,?,?,0,0,?,?)
 		ON CONFLICT(title_id,season,episode) DO UPDATE SET watched=excluded.watched,
-		watched_at=excluded.watched_at`, titleID, season, episode, boolInt(watched), watchedAt)
+		watched_at=excluded.watched_at, progress_updated_at=excluded.progress_updated_at`, titleID, season, episode, boolInt(watched), watchedAt, NowStamp())
 	return err
 }
 
 func (s *Store) SetPosition(titleID string, season, episode int, positionMs, durationMs int64) error {
-	_, err := s.db.Exec(`INSERT INTO episode_progress(title_id,season,episode,watched,position_ms,duration_ms,watched_at)
-		VALUES(?,?,?,0,?,?,'')
+	_, err := s.db.Exec(`INSERT INTO episode_progress(title_id,season,episode,watched,position_ms,duration_ms,watched_at,progress_updated_at)
+		VALUES(?,?,?,0,?,?,'',?)
 		ON CONFLICT(title_id,season,episode) DO UPDATE SET position_ms=excluded.position_ms,
-		duration_ms=excluded.duration_ms`, titleID, season, episode, positionMs, durationMs)
+		duration_ms=excluded.duration_ms, progress_updated_at=excluded.progress_updated_at`, titleID, season, episode, positionMs, durationMs, NowStamp())
+	return err
+}
+
+// ResetProgress drops all watching history of a title: watched marks and
+// saved playback positions.
+func (s *Store) ResetProgress(titleID string) error {
+	_, err := s.db.Exec(`DELETE FROM episode_progress WHERE title_id=?`, titleID)
 	return err
 }
 
@@ -162,7 +45,7 @@ func (s *Store) GetProgress(titleID string) (models.Progress, error) {
 		Scan(&p.WatchedEpisodes)
 
 	row := s.db.QueryRow(`SELECT season, episode, position_ms, duration_ms FROM episode_progress
-		WHERE title_id=? ORDER BY season DESC, episode DESC LIMIT 1`, titleID)
+		WHERE title_id=? ORDER BY progress_updated_at DESC, season DESC, episode DESC LIMIT 1`, titleID)
 	if err := row.Scan(&p.LastSeason, &p.LastEpisode, &p.PositionMs, &p.DurationMs); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return p, err
 	}
@@ -250,64 +133,5 @@ func (s *Store) SaveSource(in models.SourceInput) (*models.Source, error) {
 
 func (s *Store) DeleteSource(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM sources WHERE id=?`, id)
-	return err
-}
-
-func (s *Store) TouchSource(id int64, ok bool) {
-	if ok {
-		_, _ = s.db.Exec(`UPDATE sources SET last_ok_at=?, fail_count=0 WHERE id=?`, NowStamp(), id)
-		return
-	}
-	_, _ = s.db.Exec(`UPDATE sources SET fail_count=fail_count+1 WHERE id=?`, id)
-}
-
-// Collections
-
-type Collection struct {
-	ID        int64          `json:"id"`
-	Name      string         `json:"name"`
-	CreatedAt string         `json:"createdAt"`
-	Titles    []models.Title `json:"titles"`
-}
-
-func (s *Store) Collections() ([]Collection, error) {
-	rows, err := s.db.Query(`SELECT id, name, created_at FROM collections ORDER BY id DESC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []Collection{}
-	for rows.Next() {
-		var c Collection
-		if err := rows.Scan(&c.ID, &c.Name, &c.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) CreateCollection(name string) (Collection, error) {
-	res, err := s.db.Exec(`INSERT INTO collections(name,created_at) VALUES(?,?)`, name, NowStamp())
-	if err != nil {
-		return Collection{}, err
-	}
-	id, _ := res.LastInsertId()
-	return Collection{ID: id, Name: name, CreatedAt: NowStamp()}, nil
-}
-
-func (s *Store) DeleteCollection(id int64) error {
-	_, err := s.db.Exec(`DELETE FROM collections WHERE id=?`, id)
-	return err
-}
-
-func (s *Store) AddToCollection(collectionID int64, titleID string) error {
-	_, err := s.db.Exec(`INSERT INTO collection_items(collection_id,title_id,added_at) VALUES(?,?,?)
-		ON CONFLICT DO NOTHING`, collectionID, titleID, NowStamp())
-	return err
-}
-
-func (s *Store) RemoveFromCollection(collectionID int64, titleID string) error {
-	_, err := s.db.Exec(`DELETE FROM collection_items WHERE collection_id=? AND title_id=?`, collectionID, titleID)
 	return err
 }

@@ -24,14 +24,22 @@ export function CheckExisting(titleID: string, season: number, episodes: number[
 }
 
 /**
- * CheckNow runs one subscription poll immediately.
+ * CheckNow starts one subscription poll in the background and returns at
+ * once: polling can take minutes, the result lands in the subscriptions'
+ * lastCheckAt/lastError and the subscription:queued event. A second call
+ * while a check is running returns an error.
  */
 export function CheckNow(): $CancellablePromise<void> {
     return $Call.ByID(2171731920);
 }
 
 /**
- * DownloadEpisodes resolves the chosen episodes and queues them.
+ * DownloadEpisodes starts queueing the chosen episodes in the background.
+ * Only the request itself is checked here (no title, no episodes, a batch of
+ * the same title already running): resolving sources costs network requests
+ * per episode, so the loop runs detached from the call and reports through
+ * "episodes:progress". The returned BatchResult is always empty; the totals
+ * come in the event with final = true.
  */
 export function DownloadEpisodes(req: models$0.BatchDownload): $CancellablePromise<models$0.BatchResult | null> {
     return $Call.ByID(3085097358, req);
@@ -74,14 +82,6 @@ export function Subscription(titleID: string): $CancellablePromise<models$0.Subs
  */
 export function Subscriptions(): $CancellablePromise<models$0.Subscription[] | null> {
     return $Call.ByID(3808981758);
-}
-
-/**
- * Translations lists dubs and subtitle tracks that can be downloaded for one
- * episode of a release.
- */
-export function Translations(titleID: string, season: number): $CancellablePromise<models$0.Translation[] | null> {
-    return $Call.ByID(986141552, titleID, season);
 }
 
 export function Unsubscribe(titleID: string): $CancellablePromise<void> {

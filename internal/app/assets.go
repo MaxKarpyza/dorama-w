@@ -3,8 +3,8 @@ package app
 import (
 	"context"
 	"embed"
+	"encoding/base64"
 	"fmt"
-	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,8 +37,15 @@ func (a *App) AssetHandler(assets embed.FS) http.Handler {
 			if !a.Catalog.Images().Serve(w, r, size, "/"+src) {
 				http.NotFound(w, r)
 			}
-		case strings.HasPrefix(p, "/media/"):
-			a.serveMedia(w, r)
+		case strings.HasPrefix(p, "/rimg/"):
+			// Миниатюры со сторонних CDN (ADrama): /rimg/{size}/{base64url(url)}.
+			// Адрес едет в пути, а не в query: Android-мост ассетов
+			// (WebViewAssetLoader) отбрасывает query-строку. Старый вид
+			// /rimg/{size}?u={url} всё ещё принимается.
+			size, raw := rimgTarget(p, r.URL.Query().Get("u"))
+			if !a.Catalog.Images().ServeRemote(w, r, size, raw) {
+				http.NotFound(w, r)
+			}
 		case strings.HasPrefix(p, "/thumb/"):
 			a.serveThumb(w, r)
 		default:
@@ -47,34 +54,18 @@ func (a *App) AssetHandler(assets embed.FS) http.Handler {
 	})
 }
 
-func (a *App) serveMedia(w http.ResponseWriter, r *http.Request) {
-	id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/media/"), 10, 64)
+// rimgTarget достаёт из маршрута /rimg размер и адрес картинки: основной вид —
+// /rimg/{size}/{base64url(url)}, старый вид — /rimg/{size}?u={url} (query).
+func rimgTarget(route, query string) (string, string) {
+	size, encoded, ok := strings.Cut(strings.TrimPrefix(route, "/rimg/"), "/")
+	if !ok {
+		return size, query
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
-		http.NotFound(w, r)
-		return
+		return size, ""
 	}
-	f, err := a.Store.LocalFile(id)
-	if err != nil || f == nil {
-		http.NotFound(w, r)
-		return
-	}
-	file, err := os.Open(f.Path)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	if ct := mime.TypeByExtension(filepath.Ext(f.Path)); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, filepath.Base(f.Path), info.ModTime(), file)
+	return size, string(decoded)
 }
 
 func (a *App) serveThumb(w http.ResponseWriter, r *http.Request) {
@@ -100,8 +91,11 @@ func (a *App) serveThumb(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := a.Tools.Thumbnail(ctx, f.Path, dst); err != nil {
-		http.NotFound(w, r)
-		return
+		// Параллельный запрос того же id мог успеть положить миниатюру первым.
+		if info, statErr := os.Stat(dst); statErr != nil || info.Size() == 0 {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	serveImageFile(w, r, dst)
 }

@@ -98,6 +98,47 @@ func TestLiveFilters(t *testing.T) {
 	}
 }
 
+// TestLiveListingShape checks what the local filter and pagination rely on:
+// the share of 18+ releases and the fact that the server reports Total only on
+// the first page (the provider keeps pagination going while pages come back
+// full).
+func TestLiveListingShape(t *testing.T) {
+	c := liveClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	for page := 1; page <= 3; page++ {
+		data, err := c.Releases(ctx, ListParams{Page: page, PerPage: 30, Sort: "date_updated"})
+		if err != nil {
+			t.Fatalf("страница %d: %v", page, err)
+		}
+		adult := 0
+		for _, it := range data.Items {
+			if it.Restrict >= 18 {
+				adult++
+			}
+		}
+		t.Logf("страница %d: total=%d items=%d 18+=%d", page, data.Total, len(data.Items), adult)
+		if page > 1 && data.Total != 0 {
+			t.Errorf("страница %d вернула total=%d", page, data.Total)
+		}
+	}
+	first, err := c.Search(ctx, "дорама", 1)
+	if err != nil {
+		t.Fatalf("поиск: %v", err)
+	}
+	second, err := c.Search(ctx, "дорама", 2)
+	if err != nil {
+		t.Fatalf("поиск 2: %v", err)
+	}
+	// В отличие от /releases, поиск отдаёт total на каждой странице; за концом
+	// выдачи items пуст.
+	t.Logf("поиск: страница 1 total=%d items=%d, страница 2 total=%d items=%d",
+		first.Total, len(first.Items), second.Total, len(second.Items))
+	if len(first.Items) == 0 {
+		t.Error("поиск ничего не вернул")
+	}
+}
+
 func TestLiveCountryName(t *testing.T) {
 	c := liveClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

@@ -68,21 +68,3 @@ export function useMediaQuery(query: string): boolean {
   }, [query]);
   return matches;
 }
-
-export function useLocalToggle(
-  key: string,
-  initial = false,
-): [boolean, (v: boolean) => void] {
-  const [on, setOn] = useState<boolean>(() => {
-    const raw = localStorage.getItem(key);
-    return raw === null ? initial : raw === "1";
-  });
-  const set = useCallback(
-    (v: boolean) => {
-      setOn(v);
-      localStorage.setItem(key, v ? "1" : "0");
-    },
-    [key],
-  );
-  return [on, set];
-}

@@ -3,15 +3,19 @@ import type {
   EpisodeAir,
   LocalFile,
   Season,
+  SeasonOverview,
+  TranslationStat,
 } from "../../bindings/doramaw/internal/models/models.js";
 import {
   Catalog,
+  Episodes,
   Library,
   Player,
-  STATUS_LABELS,
   errorText,
   formatDate,
   imageUrl,
+  localToday,
+  on,
 } from "../api";
 import { useApp } from "../context";
 import {
@@ -21,14 +25,14 @@ import {
   Lightbox,
   PageLoader,
   Poster,
-  Stars,
   isBL,
   useToast,
 } from "../components";
 import { useAsync } from "../hooks";
 import { navigate } from "../router";
-import PlayerModal from "../dialogs/PlayerModal";
+import { applyPlayerReturn, playNative } from "../player";
 import SeriesDownloadDialog from "../dialogs/SeriesDownloadDialog";
+import AllSeasonsDialog from "../dialogs/AllSeasonsDialog";
 
 const PROVIDER_KIND: Record<string, string> = {
   flatrate: "Подписка",
@@ -45,6 +49,14 @@ const TRACK_LABELS: Record<string, string> = {
   auto_subtitles: "Авто-субтитры",
 };
 const TRACK_ORDER = ["original", "voice", "subtitles", "auto_subtitles"];
+
+// Короткая подпись типа перевода для чипа в списке серий.
+const TRACK_SHORT: Record<string, string> = {
+  original: "ориг.",
+  voice: "озвучка",
+  subtitles: "субт.",
+  auto_subtitles: "авто-суб.",
+};
 
 const STATUS_RU: Record<string, string> = {
   upcoming: "анонс",
@@ -76,11 +88,9 @@ function seasonTrackText(season: Season): string {
 
 export default function TitlePage({ id }: { id: string }) {
   const toast = useToast();
-  const { bump, provider, titleDownloads } = useApp();
+  const { bump, titleDownloads } = useApp();
   const dlInfo = titleDownloads[id];
   const details = useAsync(() => Catalog.Title(id), [id, bump]);
-  const entry = useAsync(() => Library.Entry(id), [id, bump]);
-  const progress = useAsync(() => Library.Progress(id), [id, bump]);
   const watchedList = useAsync(
     async () => (await Library.WatchedEpisodes(id)) ?? [],
     [id, bump],
@@ -92,16 +102,40 @@ export default function TitlePage({ id }: { id: string }) {
 
   const [openSeason, setOpenSeason] = useState<number | null>(null);
   const [seasons, setSeasons] = useState<Record<number, Season>>({});
+  const [overviews, setOverviews] = useState<Record<number, SeasonOverview>>(
+    {},
+  );
   const [seasonLoading, setSeasonLoading] = useState<number | null>(null);
   const [downloadTarget, setDownloadTarget] = useState<{
     season: number;
     episode: number;
   } | null>(null);
   const [seriesSeason, setSeriesSeason] = useState<number | null>(null);
-  const [playerFile, setPlayerFile] = useState<LocalFile | null>(null);
+  const [allSeasonsOpen, setAllSeasonsOpen] = useState(false);
   const [posterOpen, setPosterOpen] = useState(false);
-  const [note, setNote] = useState("");
-  const [noteDirty, setNoteDirty] = useState(false);
+  const [galleryOpen, setGalleryOpen] = useState<number | null>(null);
+
+  // После завершённой загрузки бэкенд объявляет library:changed: файлы
+  // тайтла нужно перечитать, иначе новая серия не появится в списке.
+  useEffect(
+    () =>
+      on<{ titleId?: string }>("library:changed", (p) => {
+        if (!p?.titleId || p.titleId === id) files.reload();
+      }),
+    [id, files.reload],
+  );
+  useEffect(
+    () =>
+      on("player:return", (p) => {
+        void applyPlayerReturn(p).finally(() => files.reload());
+      }),
+    [files.reload],
+  );
+
+  const openUrl = (url: string) =>
+    Player.OpenURL(url).catch((err) =>
+      toast(`Не удалось открыть ссылку: ${errorText(err)}`, "error"),
+    );
 
   const d = details.data;
   const trackTypeCounts = useMemo(() => {
@@ -115,7 +149,7 @@ export default function TitlePage({ id }: { id: string }) {
   const episodesBadge = useMemo(() => {
     const total = d?.episodes ?? 0;
     if (total <= 0) return "";
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localToday();
     const aired = (d?.schedule ?? []).filter(
       (e) => e.date && e.date < today,
     ).length;
@@ -134,6 +168,23 @@ export default function TitlePage({ id }: { id: string }) {
     }
     return map;
   }, [files.data]);
+  // Последняя скачанная серия каждого сезона: серии после неё считаются
+  // новыми и выделяются рамкой.
+  const lastDownloaded = useMemo(() => {
+    const m: Record<number, number> = {};
+    for (const f of files.data ?? []) {
+      if (f.season > 0 && f.episode > 0)
+        m[f.season] = Math.max(m[f.season] ?? 0, f.episode);
+    }
+    return m;
+  }, [files.data]);
+
+  /** Переводы (кто и какой тип), доступные для конкретной серии. */
+  const episodeTracks = (
+    ov: SeasonOverview | undefined,
+    number: number,
+  ): TranslationStat[] =>
+    (ov?.translations ?? []).filter((t) => (t.numbers ?? []).includes(number));
 
   const seriesEpisodes = useMemo(() => {
     if (seriesSeason === null) return [];
@@ -155,10 +206,6 @@ export default function TitlePage({ id }: { id: string }) {
       },
     ];
   }, [downloadTarget, seasons]);
-
-  useEffect(() => {
-    if (!noteDirty && entry.data) setNote(entry.data.note ?? "");
-  }, [entry.data, noteDirty]);
 
   useEffect(() => {
     if (!d) return;
@@ -192,6 +239,13 @@ export default function TitlePage({ id }: { id: string }) {
       .finally(() => {
         if (seasonReq.current === key) setSeasonLoading(null);
       });
+    // Кто и какими переводами озвучен каждый эпизод: сканирование стоит
+    // запрос на серию, поэтому грузим в фоне и не мешаем списку.
+    Episodes.Overview(id, openSeason)
+      .then((ov) => {
+        if (ov) setOverviews((prev) => ({ ...prev, [openSeason]: ov }));
+      })
+      .catch(() => {});
   }, [openSeason, id, liveSig, d, toast]);
 
   if (details.loading)
@@ -213,10 +267,22 @@ export default function TitlePage({ id }: { id: string }) {
       </div>
     );
 
-  const siteUrl = provider?.id === "adrama" ? "https://adrama.tv/" : "";
+  const cast = d.cast ?? [];
+  const hasCastPhotos = cast.some((person) => !!person.profilePath);
+  const siteUrl =
+    d.provider === "adrama"
+      ? "https://adrama.tv/"
+      : d.provider === "serialy"
+        ? "https://serialy-novinki.vip/"
+        : "";
+  const catalogPath = d.provider === "serialy" ? "/series" : "/doramas";
+  const catalogLabel = d.provider === "serialy" ? "Сериалы" : "Дорамы";
   const seasonList = [...(d.seasonList ?? [])].sort(
     (a, b) => a.season - b.season,
   );
+  const downloadSeasons = seasonList
+    .filter((s) => s.season > 0)
+    .map((s) => s.season);
   // Счётчики берём из живого списка сезонов: он обновляется при каждом
   // заходе в карточку, а метаданные остаются из кэша.
   const totalEpisodes =
@@ -229,20 +295,6 @@ export default function TitlePage({ id }: { id: string }) {
   const queueRatio =
     dlInfo && dlInfo.active > 0 ? Math.min(1, dlInfo.active / queueTotal) : 0;
 
-  const changeStatus = async (status: string) => {
-    try {
-      if (!status) await Library.RemoveEntry(id);
-      else await Library.SetStatus(id, status);
-      entry.reload();
-      toast(
-        status ? `Статус: ${STATUS_LABELS[status]}` : "Удалено из списков",
-        "ok",
-      );
-    } catch (err) {
-      toast(errorText(err), "error");
-    }
-  };
-
   const toggleWatched = async (season: number, episode: number) => {
     try {
       await Library.MarkEpisode(
@@ -252,26 +304,31 @@ export default function TitlePage({ id }: { id: string }) {
         !watched.has(`${season}:${episode}`),
       );
       watchedList.reload();
-      progress.reload();
     } catch (err) {
       toast(errorText(err), "error");
     }
   };
 
-  const openPlayer = (file: LocalFile) => setPlayerFile(file);
+  const openPlayer = async (file: LocalFile) => {
+    try {
+      await playNative(files.data ?? [file], file);
+    } catch (err) {
+      toast(errorText(err), "error");
+    }
+  };
 
   return (
     <div className="page">
       <div className="detail-hero">
         <button
           className="btn ghost small hero-back"
-          title="Вернуться в каталог"
-          onClick={() => navigate("/catalog")}
+          title={`Вернуться в каталог «${catalogLabel}»`}
+          onClick={() => navigate(catalogPath)}
         >
           <span style={{ display: "inline-flex", transform: "scaleX(-1)" }}>
             <Icon name="chevronRight" size={14} />
           </span>{" "}
-          Каталог
+          {catalogLabel}
         </button>
         <div className="hero-bg">
           {d.backdropPath || d.posterPath ? (
@@ -293,14 +350,16 @@ export default function TitlePage({ id }: { id: string }) {
             </button>
           ) : null}
           <div className="detail-info">
-            <div className="hero-eyebrow">
-              {d.countries?.length ? d.countries.join(" · ") : "Дорама"}
-              {d.status ? ` · ${STATUS_RU[d.status] || d.status}` : ""}
+            <div className="detail-head">
+              <div className="hero-eyebrow">
+                {d.countries?.length ? d.countries.join(" · ") : "Дорама"}
+                {d.status ? ` · ${STATUS_RU[d.status] || d.status}` : ""}
+              </div>
+              <h1 className="detail-title">{d.name}</h1>
+              {d.originalName && d.originalName !== d.name ? (
+                <div className="detail-original">{d.originalName}</div>
+              ) : null}
             </div>
-            <h1 className="detail-title">{d.name}</h1>
-            {d.originalName && d.originalName !== d.name ? (
-              <div className="detail-original">{d.originalName}</div>
-            ) : null}
             {d.adult || isBL(d.genres) ? (
               <div className="detail-meta">
                 {d.adult ? <span className="badge adult">18+</span> : null}
@@ -377,25 +436,13 @@ export default function TitlePage({ id }: { id: string }) {
                   </>
                 )}
               </button>
-              <button
-                className={`btn${entry.data?.favorite ? " danger" : ""}`}
-                onClick={async () => {
-                  try {
-                    await Library.ToggleFavorite(id);
-                    entry.reload();
-                  } catch (err) {
-                    toast(errorText(err), "error");
-                  }
-                }}
-              >
-                <Icon name="heart" size={15} />{" "}
-                {entry.data?.favorite ? "В избранном" : "В избранное"}
-              </button>
+              {downloadSeasons.length > 1 ? (
+                <button className="btn" onClick={() => setAllSeasonsOpen(true)}>
+                  <Icon name="download" size={15} /> Все сезоны
+                </button>
+              ) : null}
               {d.trailerUrl ? (
-                <button
-                  className="btn"
-                  onClick={() => Player.OpenURL(d.trailerUrl).catch(() => {})}
-                >
+                <button className="btn" onClick={() => openUrl(d.trailerUrl)}>
                   Трейлер
                 </button>
               ) : null}
@@ -405,6 +452,27 @@ export default function TitlePage({ id }: { id: string }) {
       </div>
 
       <div className="detail-content">
+        {(d.gallery ?? []).length > 0 ? (
+          <div className="gallery-block">
+            <div className="section-head">
+              <h2 className="section-title">Кадры</h2>
+              <span className="section-sub">{d.gallery?.length}</span>
+            </div>
+            <div className="gallery-row">
+              {(d.gallery ?? []).map((src, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  className="gallery-shot"
+                  title="Открыть кадр"
+                  onClick={() => setGalleryOpen(i)}
+                >
+                  <img src={imageUrl(src, "w342")} alt="" loading="lazy" />
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
         <div className="detail-columns" style={{ marginTop: 26 }}>
           <div>
             <div className="section">
@@ -466,10 +534,20 @@ export default function TitlePage({ id }: { id: string }) {
                           const key = `${ep.season}:${ep.number}`;
                           const isWatched = watched.has(key);
                           const file = fileMap.get(key);
+                          // Новая серия: после последней скачанной в сезоне
+                          // и ещё без файла в библиотеке.
+                          const isNew =
+                            !file &&
+                            (lastDownloaded[ep.season] ?? 0) > 0 &&
+                            ep.number > lastDownloaded[ep.season];
+                          const tracks = episodeTracks(
+                            overviews[summary.season],
+                            ep.number,
+                          );
                           return (
                             <div
                               key={key}
-                              className={`episode${isWatched ? " watched" : ""}`}
+                              className={`episode${isWatched ? " watched" : ""}${isNew ? " fresh" : ""}`}
                             >
                               <button
                                 className={`watch-dot${isWatched ? " on" : ""}`}
@@ -495,6 +573,22 @@ export default function TitlePage({ id }: { id: string }) {
                                     .filter(Boolean)
                                     .join(" · ")}
                                 </div>
+                                {tracks.length > 0 ? (
+                                  <div className="episode-tracks">
+                                    {tracks.map((tr) => (
+                                      <span
+                                        key={tr.id}
+                                        className="track-chip"
+                                        title={`${TRACK_LABELS[tr.type] || tr.type}: ${tr.title}`}
+                                      >
+                                        <span className="track-kind">
+                                          {TRACK_SHORT[tr.type] || tr.type}
+                                        </span>
+                                        {tr.title}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : null}
                               </div>
                               <div className="episode-actions">
                                 {file ? (
@@ -556,36 +650,46 @@ export default function TitlePage({ id }: { id: string }) {
               </div>
             ) : null}
 
-            {(d.cast ?? []).length > 0 ? (
+            {cast.length > 0 ? (
               <div className="section">
                 <div className="section-head">
                   <h2 className="section-title">В ролях</h2>
                 </div>
-                <div className="cast-row">
-                  {(d.cast ?? []).map((person) => (
-                    <button
-                      key={person.id}
-                      className="person"
-                      onClick={() =>
-                        navigate(
-                          `/person/${encodeURIComponent("adrama:" + person.id)}`,
-                        )
-                      }
-                    >
-                      <div className="person-avatar">
-                        {person.profilePath ? (
-                          <img
-                            src={imageUrl(person.profilePath, "w185")}
-                            alt=""
-                            loading="lazy"
-                          />
-                        ) : null}
-                      </div>
-                      <div className="person-name">{person.name}</div>
-                      <div className="person-role">{person.character}</div>
-                    </button>
-                  ))}
-                </div>
+                {hasCastPhotos ? (
+                  <div className="cast-row">
+                    {cast.map((person) => (
+                      <button
+                        key={person.id}
+                        className="person"
+                        onClick={() => {
+                          if (!person.id) return;
+                          navigate(
+                            `/person/${encodeURIComponent(`${d.provider || "adrama"}:${person.id}`)}`,
+                          );
+                        }}
+                      >
+                        <div className="person-avatar">
+                          {person.profilePath ? (
+                            <img
+                              src={imageUrl(person.profilePath, "w185")}
+                              alt=""
+                              loading="lazy"
+                            />
+                          ) : null}
+                        </div>
+                        <div className="person-name">{person.name}</div>
+                        <div className="person-role">{person.character}</div>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="cast-plain">
+                    {cast
+                      .map((person) => person.name)
+                      .filter(Boolean)
+                      .join(", ")}
+                  </p>
+                )}
               </div>
             ) : null}
           </div>
@@ -678,9 +782,9 @@ export default function TitlePage({ id }: { id: string }) {
                       href="#"
                       onClick={(e) => {
                         e.preventDefault();
-                        Player.OpenURL(
+                        openUrl(
                           `https://www.imdb.com/title/${d.externalIds?.imdb_id}/`,
-                        ).catch(() => {});
+                        );
                       }}
                     >
                       Открыть
@@ -696,7 +800,7 @@ export default function TitlePage({ id }: { id: string }) {
                       href="#"
                       onClick={(e) => {
                         e.preventDefault();
-                        Player.OpenURL(siteUrl).catch(() => {});
+                        openUrl(siteUrl);
                       }}
                     >
                       Открыть
@@ -744,7 +848,7 @@ export default function TitlePage({ id }: { id: string }) {
                               href="#"
                               onClick={(e) => {
                                 e.preventDefault();
-                                Player.OpenURL(p.url).catch(() => {});
+                                openUrl(p.url);
                               }}
                             >
                               открыть
@@ -757,63 +861,6 @@ export default function TitlePage({ id }: { id: string }) {
                 </div>
               </div>
             ) : null}
-
-            <div className="panel">
-              <div className="panel-title" style={{ fontSize: 16 }}>
-                Мой список
-              </div>
-              <div className="field" style={{ marginBottom: 12 }}>
-                <span>Статус</span>
-                <select
-                  className="select"
-                  value={entry.data?.status ?? ""}
-                  onChange={(e) => changeStatus(e.target.value)}
-                >
-                  <option value="">Не в списке</option>
-                  {Object.entries(STATUS_LABELS).map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field" style={{ marginBottom: 12 }}>
-                <span>Оценка</span>
-                <Stars
-                  value={entry.data?.rating ?? 0}
-                  onSet={async (v) => {
-                    try {
-                      await Library.SetRating(id, v);
-                      entry.reload();
-                    } catch (err) {
-                      toast(errorText(err), "error");
-                    }
-                  }}
-                />
-              </div>
-              <div className="field">
-                <span>Заметка</span>
-                <textarea
-                  className="textarea"
-                  style={{ minHeight: 70 }}
-                  value={note}
-                  onChange={(e) => {
-                    setNote(e.target.value);
-                    setNoteDirty(true);
-                  }}
-                  onBlur={async () => {
-                    if (!noteDirty) return;
-                    try {
-                      await Library.SetNote(id, note);
-                      setNoteDirty(false);
-                      entry.reload();
-                    } catch (err) {
-                      toast(errorText(err), "error");
-                    }
-                  }}
-                />
-              </div>
-            </div>
           </aside>
         </div>
       </div>
@@ -839,8 +886,13 @@ export default function TitlePage({ id }: { id: string }) {
         />
       ) : null}
 
-      {playerFile ? (
-        <PlayerModal file={playerFile} onClose={() => setPlayerFile(null)} />
+      {allSeasonsOpen ? (
+        <AllSeasonsDialog
+          titleId={id}
+          titleName={d.name}
+          seasons={downloadSeasons}
+          onClose={() => setAllSeasonsOpen(false)}
+        />
       ) : null}
 
       {posterOpen ? (
@@ -851,13 +903,36 @@ export default function TitlePage({ id }: { id: string }) {
           onClose={() => setPosterOpen(false)}
         />
       ) : null}
+
+      {galleryOpen !== null && d.gallery?.[galleryOpen] ? (
+        <Lightbox
+          src={d.galleryLarge?.[galleryOpen] || d.gallery[galleryOpen]}
+          preview={imageUrl(d.gallery[galleryOpen], "w780")}
+          alt={`${d.name} — кадр ${galleryOpen + 1}`}
+          index={galleryOpen + 1}
+          total={d.gallery?.length}
+          onPrev={() =>
+            setGalleryOpen((cur) => {
+              const n = d.gallery?.length ?? 0;
+              return cur === null || n === 0 ? cur : (cur - 1 + n) % n;
+            })
+          }
+          onNext={() =>
+            setGalleryOpen((cur) => {
+              const n = d.gallery?.length ?? 0;
+              return cur === null || n === 0 ? cur : (cur + 1) % n;
+            })
+          }
+          onClose={() => setGalleryOpen(null)}
+        />
+      ) : null}
     </div>
   );
 }
 
 // График выхода серий: прошедшие — приглушённо, ближайшая серия подсвечена.
 function SchedulePanel({ schedule }: { schedule: EpisodeAir[] }) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = localToday();
   const sorted = [...schedule]
     .filter((e) => e.date)
     .sort((a, b) =>

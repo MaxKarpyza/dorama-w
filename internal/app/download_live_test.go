@@ -65,7 +65,7 @@ func TestLiveDownload(t *testing.T) {
 			continue
 		}
 		for _, ep := range season.Episodes[:min(2, len(season.Episodes))] {
-			trs, err := a.Catalog.EpisodeTranslations(ctx, atoiSafe(ep.ID))
+			trs, err := a.Catalog.EpisodeTranslations(ctx, title.ID, ep.Season, ep.Number, atoiSafe(ep.ID))
 			if err != nil {
 				continue
 			}
@@ -87,7 +87,7 @@ func TestLiveDownload(t *testing.T) {
 					job, err := a.Downloads.Add(models.AddDownload{
 						URL: best.URL, Kind: best.Kind, Headers: best.Headers,
 						TitleID: title.ID, Season: ep.Season, Episode: ep.Number,
-						Label:  episodeLabel(ep.Season, ep.Number, tr, src),
+						Label:   episodeLabel(ep.Season, ep.Number, tr, src),
 						Variant: models.Variant{ID: "auto", Kind: best.Kind, URL: best.URL, Height: best.Quality},
 					})
 					if err != nil {

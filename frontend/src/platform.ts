@@ -1,5 +1,12 @@
 import { Player, Settings as SettingsApi } from "./api";
 
+/** Применяет тему к <html>: «system» следует за настройкой ОС. */
+export function applyTheme(theme: string) {
+  const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const value = theme === "system" ? (dark ? "dark" : "light") : theme;
+  document.documentElement.dataset.theme = value;
+}
+
 /** Android WebView: системных диалогов выбора папки нет — нужен свой. */
 export function isAndroid(): boolean {
   return /android/i.test(navigator.userAgent);
@@ -12,6 +19,8 @@ declare global {
       hasAllFilesAccess?: () => boolean;
       requestAllFilesAccess?: () => boolean;
       openVideoExternal?: (path: string) => boolean;
+      /** Нативный плеер LibVLC на Android. */
+      openNativePlayer?: (playlistJson: string) => boolean;
     };
   }
 }

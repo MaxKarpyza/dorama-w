@@ -84,7 +84,7 @@ func TestLiveTitleFresh(t *testing.T) {
 		if got := details.SeasonList[0].EpisodeCount; got != len(eps.Episodes) {
 			t.Errorf("%s: в списке %d серий, а в сезоне %d", details.Name, got, len(eps.Episodes))
 		}
-		trs, err := a.Catalog.EpisodeTranslations(ctx, atoiSafe(eps.Episodes[0].ID))
+		trs, err := a.Catalog.EpisodeTranslations(ctx, id, eps.Episodes[0].Season, eps.Episodes[0].Number, atoiSafe(eps.Episodes[0].ID))
 		if err != nil {
 			// У фильма серия синтетическая (ID 0) — треки лежат в релизе.
 			if eps.Episodes[0].ID == "0" {

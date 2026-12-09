@@ -27,10 +27,14 @@ type probeOutput struct {
 }
 
 type probeStream struct {
-	CodecType string `json:"codec_type"`
-	CodecName string `json:"codec_name"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
+	CodecType   string `json:"codec_type"`
+	CodecName   string `json:"codec_name"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	Disposition struct {
+		// AttachedPic is 1 for a cover image stored as a video stream.
+		AttachedPic int `json:"attached_pic"`
+	} `json:"disposition"`
 }
 
 type probeFormat struct {
@@ -40,14 +44,18 @@ type probeFormat struct {
 
 // Probe reads container, duration and the first video/audio stream.
 func (t *Tools) Probe(ctx context.Context, path string) (Info, error) {
-	if t == nil || !Exists(t.FFprobe) {
+	if t == nil {
+		return Info{}, errNotFound("ffprobe")
+	}
+	ffprobe := t.FFprobeBin()
+	if !Exists(ffprobe) {
 		return Info{}, errNotFound("ffprobe")
 	}
 	name := filepath.Base(path)
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	out, err := Run(ctx, t.FFprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path)
+	out, err := Run(ctx, ffprobe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path)
 	if err != nil {
 		return Info{}, fmt.Errorf("ffprobe %s: %w", name, err)
 	}
@@ -55,15 +63,28 @@ func (t *Tools) Probe(ctx context.Context, path string) (Info, error) {
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return Info{}, fmt.Errorf("ffprobe %s: не удалось разобрать ответ: %w", name, err)
 	}
+	return infoFromProbe(raw, name)
+}
 
+// infoFromProbe reads the duration and the first real video/audio stream out of
+// a ffprobe response. A cover attached as a video stream is skipped unless it
+// is the only video there is.
+func infoFromProbe(raw probeOutput, name string) (Info, error) {
 	var info Info
 	info.Container = raw.Format.FormatName
 	if d, err := strconv.ParseFloat(raw.Format.Duration, 64); err == nil && d > 0 {
 		info.DurationMs = int64(d * 1000)
 	}
+	var cover probeStream
 	for _, st := range raw.Streams {
 		switch st.CodecType {
 		case "video":
+			if st.Disposition.AttachedPic == 1 {
+				if cover.CodecName == "" {
+					cover = st
+				}
+				continue
+			}
 			if info.VCodec == "" {
 				info.VCodec = st.CodecName
 				info.Width = st.Width
@@ -74,6 +95,11 @@ func (t *Tools) Probe(ctx context.Context, path string) (Info, error) {
 				info.ACodec = st.CodecName
 			}
 		}
+	}
+	if info.VCodec == "" && cover.CodecName != "" {
+		info.VCodec = cover.CodecName
+		info.Width = cover.Width
+		info.Height = cover.Height
 	}
 	if len(raw.Streams) == 0 && info.DurationMs == 0 {
 		return Info{}, fmt.Errorf("ffprobe %s: пустой или повреждённый файл", name)

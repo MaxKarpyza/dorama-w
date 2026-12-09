@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"doramaw/internal/logfile"
 	"doramaw/internal/models"
 )
 
@@ -83,30 +84,37 @@ func (d *DownloadService) moveDownloads(oldDir, newDir string) {
 	// Partial downloads live in <dir>/.tmp; move the whole tree so unfinished
 	// jobs can resume after the switch.
 	if _, err := os.Stat(filepath.Join(oldDir, ".tmp")); err == nil {
-		_ = moveTree(filepath.Join(oldDir, ".tmp"), filepath.Join(newDir, ".tmp"))
+		if err := moveTree(filepath.Join(oldDir, ".tmp"), filepath.Join(newDir, ".tmp")); err != nil {
+			logfile.Errorf("move %s: %v", filepath.Join(oldDir, ".tmp"), err)
+		}
 	}
 
 	failed := 0
 	for i, t := range tasks {
 		if err := moveFile(t.old, t.new); err != nil {
 			failed++
+			logfile.Errorf("move %s: %v", t.old, err)
 		} else if t.isFile {
-			_ = d.app.Store.SetLocalFilePath(t.old, t.new)
+			if err := d.app.Store.SetLocalFilePath(t.old, t.new); err != nil {
+				logfile.Errorf("local_files path %s: %v", t.old, err)
+			}
 		} else {
-			_ = d.app.Store.SetJobOutputPath(t.old, t.new)
+			if err := d.app.Store.SetJobOutputPath(t.old, t.new); err != nil {
+				logfile.Errorf("download_jobs output_path %s: %v", t.old, err)
+			}
 		}
 		emitMoving(i + 1)
 	}
 
+	// Read the settings right before saving so a change made during the
+	// move is not overwritten with a stale copy.
 	settings := d.app.Settings()
 	settings.DownloadDir = newDir
-	saved, err := NewSettingsService(d.app).Save(settings)
-	if err != nil {
+	if _, err := NewSettingsService(d.app).save(settings, true); err != nil {
 		m.EmitMove(models.DirMoveProgress{Phase: "error", Error: err.Error()})
 		return
 	}
 	m.ApplySettings()
-	_ = saved
 	go func() {
 		m.CleanupStaleTemp()
 		m.NormalizeDownloads()

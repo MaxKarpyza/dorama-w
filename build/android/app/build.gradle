@@ -14,8 +14,8 @@ android {
         applicationId = "ru.doramaw.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = 30
-        versionName = "0.2.36"
+        versionCode = 3050
+        versionName = "0.3.50"
 
         // Configure supported ABIs
         ndk {
@@ -87,6 +87,8 @@ android {
             // Native libraries must be extracted to disk, otherwise they cannot
             // be executed (ffmpeg/ffprobe) and dlopen fails.
             useLegacyPackaging = true
+            // LibVLC приносит собственные библиотеки в тех же путях.
+            pickFirsts += ['**/libc++_shared.so']
         }
     }
 }
@@ -97,4 +99,6 @@ dependencies {
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'androidx.biometric:biometric:1.1.0'
     implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+    // Нативный плеер Android (PlayerActivity).
+    implementation 'org.videolan.android:libvlc-all:3.7.8'
 }

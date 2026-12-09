@@ -21,20 +21,22 @@ export function DeleteFile(fileID: number, deleteFromDisk: boolean): $Cancellabl
     return $Call.ByID(3689535611, fileID, deleteFromDisk);
 }
 
+/**
+ * DeleteGroup removes the whole title folder on disk and its library rows.
+ * It refuses when the files of one card live in different folders or when the
+ * folder is a watched/download root (or contains one): deleting that would
+ * wipe files the user never meant to touch.
+ */
+export function DeleteGroup(fileIDs: number[] | null): $CancellablePromise<void> {
+    return $Call.ByID(3168288388, fileIDs);
+}
+
 export function DeleteSource(id: number): $CancellablePromise<void> {
     return $Call.ByID(741784256, id);
 }
 
 export function DetachFile(fileID: number): $CancellablePromise<models$0.LocalFile> {
     return $Call.ByID(3621728611, fileID);
-}
-
-export function Entries(): $CancellablePromise<models$0.LibraryEntry[] | null> {
-    return $Call.ByID(1888003098);
-}
-
-export function Entry(titleID: string): $CancellablePromise<models$0.LibraryEntry | null> {
-    return $Call.ByID(4119160906, titleID);
 }
 
 export function Files(): $CancellablePromise<models$0.LocalFile[] | null> {
@@ -57,12 +59,15 @@ export function Progress(titleID: string): $CancellablePromise<models$0.Progress
     return $Call.ByID(2056825117, titleID);
 }
 
-export function RemoveEntry(titleID: string): $CancellablePromise<void> {
-    return $Call.ByID(274306078, titleID);
-}
-
 export function RemoveFolder(path: string): $CancellablePromise<string[] | null> {
     return $Call.ByID(1578057558, path);
+}
+
+/**
+ * ResetHistory clears watched marks and saved positions of a title.
+ */
+export function ResetHistory(titleID: string): $CancellablePromise<void> {
+    return $Call.ByID(2683106191, titleID);
 }
 
 export function SaveSource($in: models$0.SourceInput): $CancellablePromise<models$0.Source | null> {
@@ -73,28 +78,12 @@ export function Scan(): $CancellablePromise<void> {
     return $Call.ByID(3752408359);
 }
 
-export function SetNote(titleID: string, note: string): $CancellablePromise<models$0.LibraryEntry | null> {
-    return $Call.ByID(2328646206, titleID, note);
-}
-
 export function SetPosition(titleID: string, season: number, episode: number, positionMs: number, durationMs: number): $CancellablePromise<void> {
     return $Call.ByID(1933923949, titleID, season, episode, positionMs, durationMs);
 }
 
-export function SetRating(titleID: string, rating: number): $CancellablePromise<models$0.LibraryEntry | null> {
-    return $Call.ByID(2408718491, titleID, rating);
-}
-
-export function SetStatus(titleID: string, status: string): $CancellablePromise<models$0.LibraryEntry | null> {
-    return $Call.ByID(2737570268, titleID, status);
-}
-
 export function Sources(titleID: string, season: number, episode: number): $CancellablePromise<models$0.Source[] | null> {
     return $Call.ByID(1914326628, titleID, season, episode);
-}
-
-export function ToggleFavorite(titleID: string): $CancellablePromise<models$0.LibraryEntry | null> {
-    return $Call.ByID(1132899062, titleID);
 }
 
 export function WatchedEpisodes(titleID: string): $CancellablePromise<string[] | null> {

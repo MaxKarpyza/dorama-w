@@ -116,23 +116,45 @@ func isVideoExt(p string) bool {
 }
 
 func (h *httpDoer) headBytes(ctx context.Context, rawURL string, n int64) ([]byte, int64, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	body, total, contentType, status, err := h.headBytesOnce(ctx, rawURL, n, true)
 	if err != nil {
 		return nil, 0, "", err
 	}
+	// Some CDNs (VK/OK) reject Range requests with HTTP 400 but serve the
+	// whole file fine; retry without the header and read only the prefix.
+	if status == http.StatusBadRequest {
+		body, total, contentType, _, err = h.headBytesOnce(ctx, rawURL, n, false)
+		if err != nil {
+			return nil, 0, "", err
+		}
+	}
+	return body, total, contentType, nil
+}
+
+func (h *httpDoer) headBytesOnce(ctx context.Context, rawURL string, n int64, withRange bool) ([]byte, int64, string, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, 0, "", 0, err
+	}
 	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", n-1))
+	if withRange {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", n-1))
+	}
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, 0, "", &httpStatusError{Code: resp.StatusCode, URL: rawURL}
+		if resp.StatusCode == http.StatusBadRequest {
+			io.Copy(io.Discard, io.LimitReader(resp.Body, n))
+			return nil, 0, "", resp.StatusCode, nil
+		}
+		return nil, 0, "", resp.StatusCode, &httpStatusError{Code: resp.StatusCode, URL: rawURL}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, n))
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", resp.StatusCode, err
 	}
 	var total int64
 	if cr := resp.Header.Get("Content-Range"); cr != "" {
@@ -143,5 +165,5 @@ func (h *httpDoer) headBytes(ctx context.Context, rawURL string, n int64) ([]byt
 	if total == 0 && resp.StatusCode == http.StatusOK {
 		total = resp.ContentLength
 	}
-	return body, total, resp.Header.Get("Content-Type"), nil
+	return body, total, resp.Header.Get("Content-Type"), resp.StatusCode, nil
 }

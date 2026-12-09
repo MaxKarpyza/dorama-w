@@ -54,14 +54,16 @@ func (s *Store) SaveSubscription(sub models.Subscription) error {
 		sub.CreatedAt = now
 	}
 	sub.UpdatedAt = now
+	// The poll state (last_episode, last_check_at, last_error) is left alone:
+	// a caller editing a subscription may carry zeroes there, the poller
+	// writes these columns through SetSubscriptionCheck only.
 	_, err := s.db.Exec(`INSERT INTO subscriptions(`+subCols+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(title_id) DO UPDATE SET
 			title_name=excluded.title_name, poster_path=excluded.poster_path,
 			translation_id=excluded.translation_id, source_id=excluded.source_id,
 			season=excluded.season, from_episode=excluded.from_episode,
 			max_quality=excluded.max_quality, enabled=excluded.enabled,
-			last_episode=excluded.last_episode, updated_at=excluded.updated_at,
-			last_check_at=excluded.last_check_at, last_error=excluded.last_error`,
+			updated_at=excluded.updated_at`,
 		sub.TitleID, sub.TitleName, sub.PosterPath, sub.TranslationID, sub.SourceID, sub.Season,
 		sub.FromEpisode, sub.MaxQuality, sub.Enabled, sub.LastEpisode, sub.CreatedAt,
 		sub.UpdatedAt, sub.LastCheckAt, sub.LastError)

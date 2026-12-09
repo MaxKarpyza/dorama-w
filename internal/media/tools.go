@@ -8,13 +8,48 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Tools points at the ffmpeg binaries. Empty paths mean the binaries must be
-// available in PATH; absolute paths are used as is.
+// available in PATH; absolute paths are used as is. The paths change from the
+// settings while the scanner and the asset handler read them, so access goes
+// through SetPaths and the *Bin getters.
 type Tools struct {
 	FFmpeg  string
 	FFprobe string
+
+	mu sync.Mutex
+}
+
+// SetPaths switches the ffmpeg and ffprobe binaries.
+func (t *Tools) SetPaths(ffmpeg, ffprobe string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.FFmpeg, t.FFprobe = ffmpeg, ffprobe
+	t.mu.Unlock()
+}
+
+// FFmpegBin returns the configured ffmpeg binary.
+func (t *Tools) FFmpegBin() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.FFmpeg
+}
+
+// FFprobeBin returns the configured ffprobe binary.
+func (t *Tools) FFprobeBin() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.FFprobe
 }
 
 // Available reports whether both binaries can be found.
@@ -22,6 +57,8 @@ func (t *Tools) Available() bool {
 	if t == nil {
 		return false
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	return Exists(t.FFprobe) && Exists(t.FFmpeg)
 }
 

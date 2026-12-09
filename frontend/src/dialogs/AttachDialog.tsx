@@ -3,7 +3,7 @@ import type {
   LocalFile,
   Title,
 } from "../../bindings/doramaw/internal/models/models.js";
-import { Catalog, Library, errorText } from "../api";
+import { Catalog, Library, errorText, imageUrl } from "../api";
 import { Empty, ErrorBox, Icon, Modal, Spinner, useToast } from "../components";
 import { useDebounced } from "../hooks";
 
@@ -33,6 +33,7 @@ export default function AttachDialog({
     }
     let alive = true;
     setLoading(true);
+    setError(undefined);
     Catalog.Search(debounced, 1)
       .then((page) => alive && setResults(page.items ?? []))
       .catch((err) => alive && setError(errorText(err)))
@@ -112,7 +113,7 @@ export default function AttachDialog({
           >
             <div className="list-thumb">
               {t.posterPath ? (
-                <img src={`/img/w185${t.posterPath}`} alt="" />
+                <img src={imageUrl(t.posterPath, "w185")} alt="" />
               ) : null}
             </div>
             <div>

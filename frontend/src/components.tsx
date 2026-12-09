@@ -8,7 +8,6 @@ import React, {
 } from "react";
 import type {
   Genre,
-  HomeSection,
   Title,
 } from "../bindings/doramaw/internal/models/models.js";
 import { imageUrl } from "./api";
@@ -18,7 +17,6 @@ type IconName =
   | "home"
   | "compass"
   | "search"
-  | "bookmark"
   | "library"
   | "download"
   | "settings"
@@ -29,21 +27,23 @@ type IconName =
   | "folder"
   | "link"
   | "check"
-  | "star"
   | "chevronDown"
   | "chevronRight"
+  | "chevronLeft"
   | "arrowUp"
   | "external"
   | "refresh"
   | "plus"
   | "info"
-  | "heart"
   | "clock"
   | "film"
+  | "voice"
   | "user"
   | "list"
   | "more"
-  | "scissors";
+  | "scissors"
+  | "expand"
+  | "collapse";
 
 const ICONS: Record<IconName, React.ReactNode> = {
   home: (
@@ -64,7 +64,6 @@ const ICONS: Record<IconName, React.ReactNode> = {
       <path d="m20.2 20.2-3.7-3.7" />
     </>
   ),
-  bookmark: <path d="M6.5 3.5h11v17l-5.5-3.7-5.5 3.7z" />,
   library: (
     <>
       <rect x="3.5" y="4.5" width="7" height="15" rx="1" />
@@ -129,11 +128,9 @@ const ICONS: Record<IconName, React.ReactNode> = {
     </>
   ),
   check: <path d="m4.5 12.5 5 5 10-10" />,
-  star: (
-    <path d="m12 3.7 2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.6 9.8l5.8-.8z" />
-  ),
   chevronDown: <path d="m6 9.5 6 6 6-6" />,
   chevronRight: <path d="m9.5 6 6 6-6 6" />,
+  chevronLeft: <path d="m14.5 6-6 6 6 6" />,
   arrowUp: (
     <>
       <path d="M12 20V5" />
@@ -166,9 +163,6 @@ const ICONS: Record<IconName, React.ReactNode> = {
       <path d="M12 7.5v.5" />
     </>
   ),
-  heart: (
-    <path d="M12 20.2S4 15.2 4 9.6A4.4 4.4 0 0 1 12 6.8a4.4 4.4 0 0 1 8 2.8c0 5.6-8 10.6-8 10.6z" />
-  ),
   clock: (
     <>
       <circle cx="12" cy="12" r="9" />
@@ -179,6 +173,13 @@ const ICONS: Record<IconName, React.ReactNode> = {
     <>
       <rect x="3" y="4.5" width="18" height="15" rx="2" />
       <path d="M7 4.5v15M17 4.5v15M3 9h4M3 15h4M17 9h4M17 15h4" />
+    </>
+  ),
+  voice: (
+    <>
+      <rect x="9" y="3" width="6" height="11" rx="3" />
+      <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
+      <path d="M12 17.5V21" />
     </>
   ),
   user: (
@@ -204,6 +205,22 @@ const ICONS: Record<IconName, React.ReactNode> = {
       <circle cx="6" cy="6" r="2.5" />
       <circle cx="6" cy="18" r="2.5" />
       <path d="M8 8l11 8M8 16 19 8" />
+    </>
+  ),
+  expand: (
+    <>
+      <path d="M9 4H4v5" />
+      <path d="M15 4h5v5" />
+      <path d="M9 20H4v-5" />
+      <path d="M15 20h5v-5" />
+    </>
+  ),
+  collapse: (
+    <>
+      <path d="M4 9h5V4" />
+      <path d="M20 9h-5V4" />
+      <path d="M4 15h5v5" />
+      <path d="M20 15h-5v5" />
     </>
   ),
 };
@@ -398,15 +415,25 @@ export function isBL(genres: Genre[] | null | undefined): boolean {
   );
 }
 
-export function Badges({ title }: { title: Title }) {
+export function Badges({ title, dubbed }: { title: Title; dubbed?: number }) {
   return (
-    <div className="poster-badges">
-      {title.adult ? <span className="badge adult">18+</span> : null}
-      {isBL(title.genres) ? <span className="badge bl">BL</span> : null}
-      {title.voteAverage > 0 ? (
-        <span className="badge rating">★ {title.voteAverage.toFixed(1)}</span>
+    <>
+      <div className="poster-badges">
+        {title.adult ? <span className="badge adult">18+</span> : null}
+        {isBL(title.genres) ? <span className="badge bl">BL</span> : null}
+        {title.voteAverage > 0 ? (
+          <span className="badge rating">★ {title.voteAverage.toFixed(1)}</span>
+        ) : null}
+      </div>
+      {dubbed && dubbed > 0 ? (
+        <div className="poster-badges poster-badges-right">
+          <span className="badge voice" title={`Серий с озвучкой: ${dubbed}`}>
+            <Icon name="voice" size={12} />
+            {dubbed}
+          </span>
+        </div>
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -414,10 +441,12 @@ export function Poster({
   title,
   onClick,
   progress,
+  dubbed,
 }: {
   title: Title;
   onClick: () => void;
   progress?: number;
+  dubbed?: number;
 }) {
   const poster = imageUrl(title.posterPath, "w342");
   const meta: string[] = [];
@@ -427,7 +456,14 @@ export function Poster({
   if (title.seasons > 0)
     meta.push(title.seasons === 1 ? "1 сезон" : `${title.seasons} сез.`);
   else if (title.kind === "movie") meta.push("Фильм");
-  else if (title.episodes > 0) meta.push(`${title.episodes} сер.`);
+  if (title.kind !== "movie" && title.episodes > 0) {
+    const aired = Math.min(title.airedEpisodes ?? 0, title.episodes);
+    meta.push(
+      aired > 0
+        ? `вышло ${aired} из ${title.episodes} сер.`
+        : `${title.episodes} сер.`,
+    );
+  }
   return (
     <button className="poster" onClick={onClick} title={title.name}>
       <div className="poster-art">
@@ -436,7 +472,7 @@ export function Poster({
         ) : (
           <div className="poster-fallback">{title.name.slice(0, 1)}</div>
         )}
-        <Badges title={title} />
+        <Badges title={title} dubbed={dubbed} />
         {progress !== undefined && progress > 0 ? (
           <div className="poster-progress">
             <span style={{ width: `${Math.min(100, progress)}%` }} />
@@ -449,80 +485,7 @@ export function Poster({
   );
 }
 
-export function PosterGrid({
-  items,
-  onOpen,
-  progressFor,
-}: {
-  items: Title[];
-  onOpen: (title: Title) => void;
-  progressFor?: (title: Title) => number | undefined;
-}) {
-  return (
-    <div className="grid">
-      {items.map((title) => (
-        <Poster
-          key={title.id}
-          title={title}
-          onClick={() => onOpen(title)}
-          progress={progressFor?.(title)}
-        />
-      ))}
-    </div>
-  );
-}
-
-export function SectionRow({
-  section,
-  onOpen,
-}: {
-  section: HomeSection;
-  onOpen: (t: Title) => void;
-}) {
-  const items = section.items ?? [];
-  if (items.length === 0) return null;
-  return (
-    <section className="section">
-      <div className="section-head">
-        <h2 className="section-title">{section.title}</h2>
-        {section.subtitle ? (
-          <span className="section-sub">{section.subtitle}</span>
-        ) : null}
-      </div>
-      <div className="row">
-        {items.map((title) => (
-          <Poster key={title.id} title={title} onClick={() => onOpen(title)} />
-        ))}
-      </div>
-    </section>
-  );
-}
-
 /* ---------- misc ---------- */
-
-export function Stars({
-  value,
-  onSet,
-}: {
-  value: number;
-  onSet?: (v: number) => void;
-}) {
-  return (
-    <div className="stars" aria-label={`Оценка ${value} из 10`}>
-      {Array.from({ length: 10 }, (_, i) => (
-        <button
-          key={i}
-          className={`star${i < value ? " on" : ""}`}
-          onClick={() => onSet?.(i + 1 === value ? 0 : i + 1)}
-          disabled={!onSet}
-          aria-label={`Оценка ${i + 1}`}
-        >
-          <Icon name="star" size={15} />
-        </button>
-      ))}
-    </div>
-  );
-}
 
 export function SkeletonGrid({ count = 12 }: { count?: number }) {
   return (
@@ -543,34 +506,109 @@ export function SkeletonGrid({ count = 12 }: { count?: number }) {
 /* ---------- lightbox ---------- */
 
 // Просмотр картинки в полном размере. Закрывается крестиком, кликом по
-// самой картинке или Escape.
+// самой картинке или Escape. Для набора картинок умеет листать: стрелками
+// (кнопки по бокам и клавиши ←/→) и колесом мыши (прокрутка вниз — следующий
+// кадр, вверх — предыдущий).
 export function Lightbox({
   src,
   preview,
   alt,
+  index,
+  total,
+  onPrev,
+  onNext,
   onClose,
 }: {
   src: string;
   /** Маленькая версия того же изображения: показывается сразу, пока грузится полная. */
   preview?: string;
   alt?: string;
+  /** Номер текущей картинки (с 1) и их общее число — для счётчика. */
+  index?: number;
+  total?: number;
+  onPrev?: () => void;
+  onNext?: () => void;
   onClose: () => void;
 }) {
   const [loaded, setLoaded] = useState(false);
+  const prevSrc = useRef(src);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    // Новая картинка в том же лайтбоксе — снова показываем превью. На первом
+    // монтировании состояние не трогаем: кэшированная картинка могла уже
+    // отметиться загруженной в ref-колбэке.
+    if (prevSrc.current !== src) {
+      prevSrc.current = src;
+      setLoaded(false);
+    }
+  }, [src]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowLeft" && onPrev) onPrev();
+      else if (e.key === "ArrowRight" && onNext) onNext();
     };
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
     };
-  }, [onClose]);
+  }, [onClose, onPrev, onNext]);
+  // Листание колесом мыши. Работает нативным слушателем в non-passive режиме:
+  // React по умолчанию ставит wheel в passive, и preventDefault в нём не
+  // срабатывает. События колеса приходят сериями, поэтому движение накапливаем
+  // и переключаем кадр только после порога — одно движение колёсика = один
+  // кадр, а не пролив через весь набор. Ctrl + прокрутка на тачпаде — это
+  // зум, кадры по нему не листаем. Обработчики читаются через ref, чтобы
+  // слушатель не пересоздавался на каждый рендер.
+  const prevHandler = useRef(onPrev);
+  const nextHandler = useRef(onNext);
+  prevHandler.current = onPrev;
+  nextHandler.current = onNext;
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+    let acc = 0;
+    let lastDir = 0;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) return;
+      const prev = prevHandler.current;
+      const next = nextHandler.current;
+      if (!prev && !next) return;
+      e.preventDefault();
+      // deltaY приходит в разных единицах (пиксели, строки, страницы) —
+      // приводим к пикслям, чтобы порог был одинаковым во всех браузерах.
+      const d =
+        e.deltaMode === 1
+          ? e.deltaY * 33
+          : e.deltaMode === 2
+            ? e.deltaY * window.innerHeight
+            : e.deltaY;
+      if (!d) return;
+      const dir = d > 0 ? 1 : -1;
+      if (dir !== lastDir) acc = 0;
+      lastDir = dir;
+      acc += d;
+      if (Math.abs(acc) >= 50) {
+        acc = 0;
+        if (dir > 0) next?.();
+        else prev?.();
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   const layered = !!preview && preview !== src;
+  const navigate = (fn: () => void) => (e: React.MouseEvent) => {
+    e.stopPropagation();
+    fn();
+  };
 
   const body = layered ? (
-    <div className="lightbox-stage" onClick={onClose}>
+    <div
+      className={`lightbox-stage${loaded ? " loaded" : ""}`}
+      onClick={onClose}
+    >
       <img
         className="lightbox-img lightbox-preview"
         src={preview}
@@ -580,6 +618,10 @@ export function Lightbox({
         className={`lightbox-img lightbox-full${loaded ? " loaded" : ""}`}
         src={src}
         alt={alt ?? ""}
+        ref={(el) => {
+          // Картинка из кэша может догрузиться раньше, чем повесится onLoad.
+          if (el?.complete && el.naturalWidth > 0) setLoaded(true);
+        }}
         onLoad={() => setLoaded(true)}
       />
     </div>
@@ -588,8 +630,37 @@ export function Lightbox({
   );
 
   return (
-    <div className="lightbox" onClick={onClose}>
+    <div ref={rootRef} className="lightbox" onClick={onClose}>
       {body}
+      {onPrev ? (
+        <button
+          type="button"
+          className="lightbox-nav prev"
+          onClick={navigate(onPrev)}
+          aria-label="Предыдущий кадр"
+          title="Предыдущий кадр (← или колесо вверх)"
+        >
+          <span style={{ display: "inline-flex", transform: "scaleX(-1)" }}>
+            <Icon name="chevronRight" size={18} />
+          </span>
+        </button>
+      ) : null}
+      {onNext ? (
+        <button
+          type="button"
+          className="lightbox-nav next"
+          onClick={navigate(onNext)}
+          aria-label="Следующий кадр"
+          title="Следующий кадр (→ или колесо вниз)"
+        >
+          <Icon name="chevronRight" size={18} />
+        </button>
+      ) : null}
+      {index && total && total > 1 ? (
+        <div className="lightbox-counter">
+          {index} / {total}
+        </div>
+      ) : null}
       <button
         type="button"
         className="lightbox-close"

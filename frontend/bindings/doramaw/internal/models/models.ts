@@ -25,6 +25,11 @@ export interface AddDownload {
 export interface BatchDownload {
     "titleId": string;
     "season": number;
+
+    /**
+     * непусто — загрузить перечисленные сезоны (Episodes пусто = все серии)
+     */
+    "seasons": number[] | null;
     "episodes": number[] | null;
     "translationId": number;
     "sourceId": number;
@@ -38,11 +43,13 @@ export interface BatchDownload {
 }
 
 /**
- * BatchResult reports per-episode outcomes of a batch queueing request.
+ * BatchResult reports per-episode outcomes of a batch queueing request. Since
+ * the batch runs in the background, the returned value is always empty; the
+ * real outcome arrives in the final "episodes:progress" event.
  */
 export interface BatchResult {
     "queued": string[] | null;
-    "failed": {"episode": number, "error": string}[] | null;
+    "failed": EpisodeFailure[] | null;
 }
 
 export interface CastMember {
@@ -86,6 +93,11 @@ export interface DiscoverQuery {
      * "" | movie | series | miniseries
      */
     "kind": string;
+
+    /**
+     * id каталога; пусто — активный
+     */
+    "provider": string;
 }
 
 export interface DownloadProgress {
@@ -136,6 +148,14 @@ export interface EpisodeAir {
 }
 
 /**
+ * EpisodeFailure is one episode that could not be queued.
+ */
+export interface EpisodeFailure {
+    "episode": number;
+    "error": string;
+}
+
+/**
  * ExistingFile reports a download target file that is already on disk.
  */
 export interface ExistingFile {
@@ -166,23 +186,6 @@ export interface FolderListing {
 export interface Genre {
     "id": number;
     "name": string;
-}
-
-export interface Home {
-    "provider": ProviderInfo;
-    "sections": HomeSection[] | null;
-}
-
-export interface HomeSection {
-    "id": string;
-    "title": string;
-    "subtitle": string;
-
-    /**
-     * poster | wide
-     */
-    "kind": string;
-    "items": Title[] | null;
 }
 
 export interface Job {
@@ -220,23 +223,62 @@ export interface LibraryChanged {
     "titleId": string;
 }
 
-export interface LibraryEntry {
+/**
+ * LibrarySyncItem — один найденный в каталоге сторонний сериал библиотеки.
+ */
+export interface LibrarySyncItem {
+    /**
+     * Folder — папка (или имя группы) локального сериала; Name — имя, по
+     * которому искали в каталоге.
+     */
+    "folder": string;
+    "name": string;
     "titleId": string;
+    "titleName": string;
+    "poster": string;
 
     /**
-     * planned | watching | completed | paused | dropped
+     * нечёткое совпадение имён, 0..1
      */
-    "status": string;
+    "score": number;
 
     /**
-     * 0..10
+     * Эпизоды каталога и их покрытие локальными файлами. EpisodesChecked
+     * ложен, если список серий каталога не удалось получить.
      */
-    "rating": number;
-    "favorite": boolean;
-    "note": string;
-    "addedAt": string;
-    "updatedAt": string;
-    "title"?: Title | null;
+    "episodesChecked": boolean;
+    "episodesTotal": number;
+    "episodesPresent": number;
+    "episodesMissing": number;
+
+    /**
+     * «S02E05», до 12 штук
+     */
+    "missingEpisodes": string[] | null;
+
+    /**
+     * привязанных файлов
+     */
+    "attached": number;
+}
+
+/**
+ * LibrarySyncResult — итог автопрохода синхронизации библиотеки с каталогом
+ * после сканирования. Событие «library:sync».
+ */
+export interface LibrarySyncResult {
+    "runAt": string;
+
+    /**
+     * проверенных групп
+     */
+    "groups": number;
+
+    /**
+     * найденных совпадений ≥ порога
+     */
+    "matched": number;
+    "items": LibrarySyncItem[] | null;
 }
 
 export interface LocalFile {
@@ -256,6 +298,47 @@ export interface LocalFile {
     "container": string;
     "createdAt": string;
     "thumbUrl": string;
+
+    /**
+     * Watched и PositionMs берутся из episode_progress того же тайтла и серии:
+     * по ним библиотека выбирает, с чего продолжить просмотр.
+     */
+    "watched": boolean;
+    "positionMs": number;
+    "progressUpdatedAt": string;
+
+    /**
+     * MatchedBy — источник привязки: "" | "auto" | "download" | "manual" |
+     * "fuzzy" ( автоподбор после скана) | "detached" (пользователь отвязал).
+     */
+    "matchedBy": string;
+}
+
+/**
+ * NativePlayerState — снимок встроенного плеера для HTML-управления.
+ */
+export interface NativePlayerState {
+    "open": boolean;
+    "index": number;
+    "title": string;
+    "positionMs": number;
+    "durationMs": number;
+    "paused": boolean;
+    "ended": boolean;
+    "rate": number;
+    "volume": number;
+    "subtitle": string;
+    "audio": string;
+    "subtitles": NativeTrack[] | null;
+    "audios": NativeTrack[] | null;
+}
+
+/**
+ * NativeTrack — аудио- или субтитровая дорожка встроенного плеера.
+ */
+export interface NativeTrack {
+    "id": number;
+    "name": string;
 }
 
 export interface Page {
@@ -305,6 +388,12 @@ export interface ProviderInfo {
      */
     "name": string;
     "notice": string;
+
+    /**
+     * APIHost — адрес сервера каталога, выбранный при поиске (без схемы);
+     * пусто, пока сервер не найден.
+     */
+    "apiHost": string;
 }
 
 export interface ScanProgress {
@@ -461,6 +550,11 @@ export interface Title {
     "voteCount": number;
     "seasons": number;
     "episodes": number;
+
+    /**
+     * сколько серий уже вышло
+     */
+    "airedEpisodes": number;
     "year": number;
 
     /**
@@ -487,6 +581,11 @@ export interface TitleDetails {
     "voteCount": number;
     "seasons": number;
     "episodes": number;
+
+    /**
+     * сколько серий уже вышло
+     */
+    "airedEpisodes": number;
     "year": number;
 
     /**
@@ -516,6 +615,13 @@ export interface TitleDetails {
      * PosterLarge — постер в полном разрешении: в списках приходит уменьшенный.
      */
     "posterLarge": string;
+
+    /**
+     * Gallery — кадры из сериала (средний размер), GalleryLarge — оригиналы.
+     * Пусто, если источник не отдал галерею.
+     */
+    "gallery": string[] | null;
+    "galleryLarge": string[] | null;
 }
 
 /**

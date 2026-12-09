@@ -2,20 +2,25 @@ package app
 
 import (
 	"context"
-	"sync"
+	"errors"
 	"time"
 
 	"doramaw/internal/logfile"
 	"doramaw/internal/models"
+	"doramaw/internal/store"
 )
 
 // subscriptionPoll is how often the watcher checks known releases.
 const subscriptionPoll = 30 * time.Minute
 
+// errCheckRunning is returned when a poll is already in progress.
+var errCheckRunning = errors.New("проверка подписок уже идёт")
+
 // startSubscriptions launches the background watcher.
 func (a *App) startSubscriptions(ctx context.Context) {
 	a.subOnce.Do(func() {
 		a.subCtx, a.subCancel = context.WithCancel(ctx)
+		a.subWg.Add(1)
 		go a.subscriptionLoop(a.subCtx)
 	})
 }
@@ -28,7 +33,6 @@ func (a *App) stopSubscriptions() {
 }
 
 func (a *App) subscriptionLoop(ctx context.Context) {
-	a.subWg.Add(1)
 	defer a.subWg.Done()
 	// First pass a minute after start so the UI opens quickly.
 	timer := time.NewTimer(time.Minute)
@@ -38,7 +42,8 @@ func (a *App) subscriptionLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if err := a.checkSubscriptions(false); err != nil {
+			// A manual check holding the lock simply replaces this pass.
+			if err := a.checkSubscriptions(); err != nil && !errors.Is(err, errCheckRunning) {
 				logfile.Errorf("subscriptions: %v", err)
 			}
 			timer.Reset(subscriptionPoll)
@@ -46,16 +51,26 @@ func (a *App) subscriptionLoop(ctx context.Context) {
 	}
 }
 
-// checkSubscriptions polls every enabled subscription and queues new episodes.
-func (a *App) checkSubscriptions(force bool) error {
-	if force {
-		a.subMu.Lock()
-		defer a.subMu.Unlock()
-	} else if !a.subMu.TryLock() {
-		return nil
-	} else {
-		defer a.subMu.Unlock()
+// pollContext returns the watcher context, so App.Close can cut a running
+// check short; before the watcher starts the check runs on its own.
+func (a *App) pollContext() context.Context {
+	if a.subCtx != nil {
+		return a.subCtx
 	}
+	return context.Background()
+}
+
+// checkSubscriptions polls every enabled subscription and queues new episodes.
+// Only one check runs at a time: a second call returns errCheckRunning.
+func (a *App) checkSubscriptions() error {
+	if !a.subMu.TryLock() {
+		return errCheckRunning
+	}
+	defer a.subMu.Unlock()
+	return a.pollSubscriptions(a.pollContext())
+}
+
+func (a *App) pollSubscriptions(pctx context.Context) error {
 	subs, err := a.Store.Subscriptions()
 	if err != nil {
 		return err
@@ -64,11 +79,12 @@ func (a *App) checkSubscriptions(force bool) error {
 		if !sub.Enabled {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		ctx, cancel := context.WithTimeout(pctx, 5*time.Minute)
 		err := a.pollSubscription(ctx, sub)
 		cancel()
+		// The outcome is already stored by pollSubscription (with the new
+		// lastEpisode); writing it again here would roll lastEpisode back.
 		if err != nil {
-			_ = a.Store.SetSubscriptionCheck(sub.TitleID, storeStamp(), sub.LastEpisode, err.Error())
 			logfile.Errorf("subscriptions %s: %v", sub.TitleName, err)
 		}
 	}
@@ -78,6 +94,7 @@ func (a *App) checkSubscriptions(force bool) error {
 func (a *App) pollSubscription(ctx context.Context, sub models.Subscription) error {
 	eps, err := a.episodeRefs(ctx, sub.TitleID, sub.Season)
 	if err != nil {
+		_ = a.Store.SetSubscriptionCheck(sub.TitleID, store.NowStamp(), sub.LastEpisode, err.Error())
 		return err
 	}
 	last := sub.LastEpisode
@@ -96,17 +113,17 @@ func (a *App) pollSubscription(ctx context.Context, sub models.Subscription) err
 			MaxQuality: sub.MaxQuality,
 		})
 		if err != nil {
-			if err.Error() == "уже в очереди" {
+			if errors.Is(err, errAlreadyQueued) {
 				highest = ep.Number
 				continue
 			}
-			_ = a.Store.SetSubscriptionCheck(sub.TitleID, storeStamp(), highest, err.Error())
+			_ = a.Store.SetSubscriptionCheck(sub.TitleID, store.NowStamp(), highest, err.Error())
 			return err
 		}
 		queued++
 		highest = ep.Number
 	}
-	if err := a.Store.SetSubscriptionCheck(sub.TitleID, storeStamp(), highest, ""); err != nil {
+	if err := a.Store.SetSubscriptionCheck(sub.TitleID, store.NowStamp(), highest, ""); err != nil {
 		return err
 	}
 	if queued > 0 {
@@ -114,5 +131,3 @@ func (a *App) pollSubscription(ctx context.Context, sub models.Subscription) err
 	}
 	return nil
 }
-
-var _ = sync.Mutex{}
