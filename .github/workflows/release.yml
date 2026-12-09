@@ -155,12 +155,17 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - uses: android-actions/setup-android@v3
-
       - name: Install Android SDK packages
         run: |
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.2.12479018"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          TOOLS_BIN="$(ls -d "$SDK"/cmdline-tools/*/bin 2>/dev/null | tail -1)"
+          echo "$TOOLS_BIN:$SDK/platform-tools" >> "$GITHUB_PATH"
+          "$TOOLS_BIN/sdkmanager" --sdk_root="$SDK" --licenses </dev/null >/dev/null || true
+          "$TOOLS_BIN/sdkmanager" --sdk_root="$SDK" --install \
+            "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Install build tools
         run: |
