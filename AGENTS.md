@@ -18,6 +18,7 @@ task dev                                 # порт 9246
 task build                               # bin/doramaw.exe
 task package                             # NSIS (нужен makensis)
 pwsh -File scripts/build-android.ps1     # bin/doramaw.apk (debug, arm64 + x86_64)
+pwsh -File scripts/release.ps1           # собрать всё и опубликовать релиз
 go test ./internal/...
 ```
 
@@ -27,14 +28,27 @@ go test ./internal/...
 
 Все сборки складываются только в `bin/` — там же портативные данные `bin/data`:
 
-| Что | Команда | Путь |
-| --- | --- | --- |
-| Windows exe | `task build` | `bin/doramaw.exe` |
-| Установщик NSIS | `task package` | `bin/doramaw-amd64-installer.exe` |
-| Android APK | `pwsh -File scripts/build-android.ps1` | `bin/doramaw.apk` |
-| Server (без GUI) | `task build:server` | `bin/doramaw-server.exe` |
+| Что              | Команда                                | Путь                              |
+| ---------------- | -------------------------------------- | --------------------------------- |
+| Windows exe      | `task build`                           | `bin/doramaw.exe`                 |
+| Установщик NSIS  | `task package`                         | `bin/doramaw-amd64-installer.exe` |
+| Android APK      | `pwsh -File scripts/build-android.ps1` | `bin/doramaw.apk`                 |
+| Server (без GUI) | `task build:server`                    | `bin/doramaw-server.exe`          |
 
 В корне репозитория exe/apk не держим: `bin/` — единственное место выдачи.
+
+## Релизы
+
+- Релизы собираются и публикуются **локально**: `pwsh -File scripts/release.ps1`.
+  Скрипт собирает Windows exe и NSIS-установщик, Linux (`tar.gz`, `.deb`, `.rpm`),
+  Android APK, ставит тег `v<версия>` и создаёт GitHub Release.
+- Флаги: `-Draft`, `-SkipAndroid`, `-SkipLinux`, `-SkipWindows`, `-SkipInstaller`,
+  `-NoPush`, `-DryRun`.
+- Версия берётся из `main.go`; перед запуском она уже должна быть поднята во всех
+  файлах, а рабочая копия — закоммичена и чистая.
+- GitHub Actions (`.github/workflows/release.yml`) — только ручной фолбэк
+  (`workflow_dispatch`) для сборки артефактов без публикации; по тегу не запускается.
+  Основной путь релиза — локальный скрипт.
 
 ## Структура
 
@@ -71,16 +85,16 @@ go test ./internal/...
 
 Куда писать при изменении:
 
-| Меняешь | Документ |
-| --- | --- |
-| Слои, зависимости, потоки данных, платформенные ветки | `doc/architecture.md` |
-| Wails-сервисы, их методы, события, asset handler, автозагрузку серий, перенос папок | `doc/backend.md` |
-| API ADrama, кэш ответов, прокси, источники видео, resolve, кэш картинок | `doc/catalog.md` |
-| Очередь и движки загрузок, HLS/DASH/ffmpeg, склейку, имена файлов, `.tmp` | `doc/downloads.md` |
-| Схему БД и миграции, настройки, сканер библиотеки, ffprobe/миниатюры, логи | `doc/storage.md` |
-| Страницы, диалоги, роутер, контекст, события и подписки, стили, Android-UI | `doc/frontend.md` |
-| Сборку, артефакты, версию, упаковку и релиз | `doc/build.md` |
-| Логи, папку данных, типовые сбои, тесты и live-проверки | `doc/troubleshooting.md` |
+| Меняешь                                                                             | Документ                 |
+| ----------------------------------------------------------------------------------- | ------------------------ |
+| Слои, зависимости, потоки данных, платформенные ветки                               | `doc/architecture.md`    |
+| Wails-сервисы, их методы, события, asset handler, автозагрузку серий, перенос папок | `doc/backend.md`         |
+| API ADrama, кэш ответов, прокси, источники видео, resolve, кэш картинок             | `doc/catalog.md`         |
+| Очередь и движки загрузок, HLS/DASH/ffmpeg, склейку, имена файлов, `.tmp`           | `doc/downloads.md`       |
+| Схему БД и миграции, настройки, сканер библиотеки, ffprobe/миниатюры, логи          | `doc/storage.md`         |
+| Страницы, диалоги, роутер, контекст, события и подписки, стили, Android-UI          | `doc/frontend.md`        |
+| Сборку, артефакты, версию, упаковку и релиз                                         | `doc/build.md`           |
+| Логи, папку данных, типовые сбои, тесты и live-проверки                             | `doc/troubleshooting.md` |
 
 ## Конвенции
 
@@ -98,6 +112,7 @@ go test ./internal/...
 `go build -tags mcp -o bin/doramaw-mcp.exe .` — встроенный MCP Wails на `http://127.0.0.1:9099/mcp`.
 
 ## Проверки (уточнение)
+
 - `go build ./...` падает на `build/ios` (служебный пакет без main). Используйте `go build . ./internal/...` и `go vet . ./internal/...`.
 - E2E-тест загрузок требует ffmpeg/ffprobe в PATH (иначе skip): `go test ./internal/download -run TestDownloadHLSPlainAndAES -v`.
 - Live-тесты каталога (нужен сеть): `ADRAMA_LIVE=1 go test ./internal/adrama ./internal/resolve`.

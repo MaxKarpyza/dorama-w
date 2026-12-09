@@ -188,21 +188,24 @@ cd frontend && pnpm build
 6. При необходимости `task package` и/или `pwsh -File scripts/build-android.ps1`.
 7. Проверить, что в `bin/` лежат только актуальные артефакты.
 
-## Релиз на GitHub
+## Релиз
+
+Релизы собираются и публикуются локально:
 
 ```
-git tag v0.3.51
-git push origin v0.3.51
+pwsh -File scripts/release.ps1            # всё: APK, Linux, Windows, тег, релиз
+pwsh -File scripts/release.ps1 -Draft     # черновик релиза
+pwsh -File scripts/release.ps1 -SkipAndroid
 ```
 
-Тег запускает `.github/workflows/release.yml`:
+Скрипт идёт по шагам: Android APK → Linux (`tar.gz`, `.deb`, `.rpm`) → Windows
+exe и NSIS, собирает файлы в `dist/`, проверяет их, ставит тег `v<версия>` и
+создаёт GitHub Release с заметками из `doc/changelog.md`.
 
-- Windows (`windows-latest`): `task package` → портативный exe и установщик NSIS;
-- Linux (`ubuntu-24.04`): `task build` → бинарник, `.deb` и `.rpm`;
-- Android (`ubuntu-24.04`): `scripts/fetch-ffmpeg-android.ps1` и
-  `scripts/build-android.ps1` → `doramaw-android.apk` (arm64 + x86_64);
-- джоб `release` прикрепляет файлы к GitHub Release.
+Требования: чистая рабочая копия (всё закоммичено), `gh` с доступом к
+репозиторию, `makensis` для установщика (без него — `-SkipInstaller`).
+Версия берётся из `main.go` и заранее поднимается во всех файлах.
 
-Ручной запуск — `workflow_dispatch`: собирает артефакты без публикации релиза.
-Android собирается тем же скриптом, что и локально; для Linux он определяет
-NDK, clang и Gradle по платформе.
+CI (`.github/workflows/release.yml`) — только ручной фолбэк `workflow_dispatch`:
+собирает артефакты Windows/Linux/Android, но релиз не публикует. По тегу не
+запускается.

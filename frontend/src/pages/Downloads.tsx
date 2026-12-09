@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   DownloadProgress,
   DownloadState,
@@ -66,7 +74,7 @@ const JobRow = memo(function JobRow({
       ? "downloading"
       : job.status;
   return (
-    <div className="job">
+    <div className="job" data-job-id={job.id}>
       <div style={{ minWidth: 0 }}>
         <div className="job-title">
           <span className={`status-dot ${statusClass}`} />
@@ -297,11 +305,58 @@ export default function DownloadsPage({
   );
   const resumableCount = useMemo(
     () =>
-      (jobs ?? []).filter(
-        (j) => j.status === "paused" || j.status === "failed",
-      ).length,
+      (jobs ?? []).filter((j) => j.status === "paused" || j.status === "failed")
+        .length,
     [jobs],
   );
+
+  // Активные задачи первыми (внутри активных — по createdAt по возрастанию),
+  // остальные — в прежнем порядке бэкенда (новые сверху).
+  const orderedJobs = useMemo(() => {
+    const list = jobs ?? [];
+    if (list.length === 0) return list;
+    const active = list
+      .filter((j) => ACTIVE.has(j.status))
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const rest = list.filter((j) => !ACTIVE.has(j.status));
+    return [...active, ...rest];
+  }, [jobs]);
+
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const prevTopsRef = useRef<Map<string, number>>(new Map());
+
+  useLayoutEffect(() => {
+    const root = listRef.current;
+    if (!root) return;
+    const reduced = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    const rows = Array.from(
+      root.querySelectorAll<HTMLElement>("[data-job-id]"),
+    );
+    const next = new Map<string, number>();
+    rows.forEach((row) => {
+      const id = row.dataset.jobId;
+      if (!id) return;
+      const top = row.getBoundingClientRect().top;
+      next.set(id, top);
+      const prev = prevTopsRef.current.get(id);
+      if (reduced || prev === undefined || Math.abs(prev - top) < 1) return;
+      row.style.transition = "none";
+      row.style.transform = `translateY(${prev - top}px)`;
+    });
+    if (!reduced) {
+      requestAnimationFrame(() => {
+        rows.forEach((row) => {
+          if (!row.style.transform) return;
+          row.style.transition =
+            "transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1)";
+          row.style.transform = "";
+        });
+      });
+    }
+    prevTopsRef.current = next;
+  }, [orderedJobs]);
 
   const act = useCallback(
     async (fn: () => Promise<unknown>) => {
@@ -452,8 +507,8 @@ export default function DownloadsPage({
           hint="Выберите серии в карточке дорамы или вставьте прямую ссылку на поток."
         />
       ) : (
-        <div>
-          {(jobs ?? []).map((job) => (
+        <div ref={listRef}>
+          {orderedJobs.map((job) => (
             <JobRow
               key={job.id}
               job={job}

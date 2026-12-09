@@ -341,6 +341,18 @@ func atoi(s string) int {
 	return n
 }
 
+// fetchHLSBody читает плейлист с повторами: CDN иногда отвечает 504/5xx,
+// а без повтора вся серия падает с «Gateway Timeout».
+func fetchHLSBody(ctx context.Context, doer *httpDoer, rawURL string) (string, error) {
+	var body string
+	err := withRetry(ctx, 4, func() error {
+		var e error
+		body, e = doer.fetchString(ctx, rawURL, nil, 16<<20)
+		return e
+	})
+	return body, err
+}
+
 // runHLS downloads an HLS VOD playlist into workDir.
 func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, workDir string) (*produced, error) {
 	settings := m.settings()
@@ -349,7 +361,7 @@ func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, work
 	if playlistURL == "" {
 		playlistURL = job.URL
 	}
-	body, err := doer.fetchString(ctx, playlistURL, nil, 16<<20)
+	body, err := fetchHLSBody(ctx, doer, playlistURL)
 	if err != nil {
 		return nil, fmt.Errorf("плейлист: %w", err)
 	}
@@ -370,7 +382,7 @@ func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, work
 		if s := firstSubtitle(pl, pick.SubGroup); s != "" {
 			subURL = s
 		}
-		body, err = doer.fetchString(ctx, pick.URL, nil, 16<<20)
+		body, err = fetchHLSBody(ctx, doer, pick.URL)
 		if err != nil {
 			return nil, fmt.Errorf("медиаплейлист: %w", err)
 		}
@@ -392,7 +404,7 @@ func (m *Manager) runHLS(ctx context.Context, job *models.Job, c *counters, work
 	videoSegs := pl.Segments
 	var audioSegs []hlsSegment
 	if audioURL != "" {
-		abody, err := doer.fetchString(ctx, audioURL, nil, 16<<20)
+		abody, err := fetchHLSBody(ctx, doer, audioURL)
 		if err != nil {
 			return nil, fmt.Errorf("аудиоплейлист: %w", err)
 		}
@@ -688,7 +700,7 @@ func (m *Manager) fetchSegment(ctx context.Context, headers map[string]string, p
 // downloadSubtitles saves a WebVTT subtitle track (plain file or HLS playlist).
 func (m *Manager) downloadSubtitles(ctx context.Context, headers map[string]string, proxy string, subURL, dst string) (string, error) {
 	doer := m.doerFor(headers, proxy)
-	body, err := doer.fetchString(ctx, subURL, nil, 8<<20)
+	body, err := fetchHLSBody(ctx, doer, subURL)
 	if err != nil {
 		return "", err
 	}
@@ -701,7 +713,7 @@ func (m *Manager) downloadSubtitles(ctx context.Context, headers map[string]stri
 			if len(pl.Variants) == 0 {
 				return "", errors.New("нет субтитров")
 			}
-			body, err = doer.fetchString(ctx, pl.Variants[0].URL, nil, 8<<20)
+			body, err = fetchHLSBody(ctx, doer, pl.Variants[0].URL)
 			if err != nil {
 				return "", err
 			}
