@@ -199,7 +199,10 @@ git push origin v0.3.51
 
 - Windows (`windows-latest`): `task package` → портативный exe и установщик NSIS;
 - Linux (`ubuntu-24.04`): `task build` → бинарник, `.deb` и `.rpm`;
+- Android (`ubuntu-24.04`): `scripts/fetch-ffmpeg-android.ps1` и
+  `scripts/build-android.ps1` → `doramaw-android.apk` (arm64 + x86_64);
 - джоб `release` прикрепляет файлы к GitHub Release.
 
 Ручной запуск — `workflow_dispatch`: собирает артефакты без публикации релиза.
-Android APK в CI пока не собирается — только локально скриптом.
+Android собирается тем же скриптом, что и локально; для Linux он определяет
+NDK, clang и Gradle по платформе.

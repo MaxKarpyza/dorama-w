@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.54 - 2026-12-09
+
+**Новое**
+
+- В релизах теперь есть Android APK: CI собирает `arm64-v8a` и `x86_64` и
+  прикрепляет `doramaw-android.apk` вместе с Windows- и Linux-сборками.
+
+**Изменено**
+
+- `scripts/build-android.ps1` и `scripts/fetch-ffmpeg-android.ps1` работают
+  не только на Windows: путь к NDK, clang и Gradle определяются по платформе.
+
 ## 0.3.53 - 2026-12-09
 
 **Изменено**

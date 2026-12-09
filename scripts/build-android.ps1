@@ -1,4 +1,4 @@
-# Сборка Android-версии DoramaW (Windows).
+# Сборка Android-версии DoramaW (Windows, Linux, macOS).
 #
 # Wails-шаблон собирает Android через POSIX-скрипты (uname/sh/gradlew), на Windows
 # они не работают, поэтому шаги повторены здесь на PowerShell:
@@ -23,14 +23,19 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $sdk = $env:ANDROID_HOME
-if (-not $sdk) { $sdk = "C:\Android\sdk" }
+if (-not $sdk) {
+    if ($IsWindows) { $sdk = "C:\Android\sdk" } else { throw "Android SDK не найден: задайте ANDROID_HOME" }
+}
 $ndk = $env:ANDROID_NDK_HOME
 if (-not $ndk) {
-    $ndk = Get-ChildItem "$sdk\ndk\*" -Directory | Sort-Object Name | Select-Object -Last 1 -ExpandProperty FullName
+    $ndk = Get-ChildItem (Join-Path $sdk "ndk/*") -Directory | Sort-Object Name | Select-Object -Last 1 -ExpandProperty FullName
 }
 if (-not $ndk) { throw "Android NDK не найден: задайте ANDROID_NDK_HOME" }
 
-$toolchain = "$ndk\toolchains\llvm\prebuilt\windows-x86_64\bin"
+$prebuilt = Get-ChildItem (Join-Path $ndk "toolchains/llvm/prebuilt/*") -Directory | Select-Object -First 1 -ExpandProperty FullName
+if (-not $prebuilt) { throw "Не найден toolchain в NDK: $ndk" }
+$toolchain = Join-Path $prebuilt "bin"
+$clangSuffix = if ($IsWindows) { ".cmd" } else { "" }
 
 # GOARCH -> (каталог jniLibs, цель clang, доп. флаги линковки)
 $targets = @{
@@ -80,8 +85,8 @@ try {
     Write-Host "4/6 libwails.so"
     foreach ($arch in $builds) {
         $t = $targets[$arch]
-        $env:CC = "$toolchain\$($t.Target)-clang.cmd"
-        $env:CXX = "$toolchain\$($t.Target)-clang++.cmd"
+        $env:CC = Join-Path $toolchain "$($t.Target)-clang$clangSuffix"
+        $env:CXX = Join-Path $toolchain "$($t.Target)-clang++$clangSuffix"
         $env:CGO_ENABLED = "1"
         $env:GOOS = "android"
         $env:GOARCH = $arch
@@ -121,7 +126,11 @@ try {
     Write-Host "6/6 Gradle"
     Push-Location build/android
     try {
-        & .\gradlew.bat assembleDebug --no-daemon
+        if ($IsWindows) {
+            & .\gradlew.bat assembleDebug --no-daemon
+        } else {
+            & bash ./gradlew assembleDebug --no-daemon
+        }
         if ($LASTEXITCODE -ne 0) { throw "gradle assembleDebug" }
     } finally {
         Pop-Location
@@ -133,7 +142,8 @@ try {
 
     if ($Install) {
         Write-Host "установка"
-        $adb = "$sdk\platform-tools\adb.exe"
+        $adb = Join-Path $sdk "platform-tools/adb"
+        if ($IsWindows) { $adb = "$adb.exe" }
         & $adb install -r "bin/doramaw.apk"
         & $adb shell am start -n ru.doramaw.app/com.wails.app.MainActivity
     }

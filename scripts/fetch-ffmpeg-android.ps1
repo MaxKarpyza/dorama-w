@@ -17,8 +17,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $root = Split-Path $PSScriptRoot -Parent
-$out = Join-Path $root "build\android\ffmpeg"
-$tmp = Join-Path $env:TEMP "doramaw-ffmpeg"
+$out = Join-Path $root "build/android/ffmpeg"
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "doramaw-ffmpeg"
 
 $release = 'Release-2026-08-10'
 $baseUrl = "https://github.com/tqk2811/FFmpegBuild/releases/download/$release"
@@ -48,8 +48,9 @@ function Get-Archive {
     try {
         Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -MaximumRedirection 10 -TimeoutSec 900
     } catch {
-        Write-Warning "Invoke-WebRequest не сработал ($($_.Exception.Message)), пробуем curl.exe"
-        & curl.exe -L --fail --retry 3 --retry-delay 5 -o $Dest $Url
+        Write-Warning "Invoke-WebRequest не сработал ($($_.Exception.Message)), пробуем curl"
+        $curl = if ($IsWindows) { "curl.exe" } else { "curl" }
+        & $curl -L --fail --retry 3 --retry-delay 5 -o $Dest $Url
         if ($LASTEXITCODE -ne 0) { throw "Не удалось скачать $Url (curl exit $LASTEXITCODE)" }
     }
     if (-not (Test-Path $Dest)) { throw "Файл не создан: $Dest" }
@@ -59,8 +60,9 @@ function Get-Archive {
 function Expand-ArchiveXz {
     param([string]$Archive, [string]$DestDir)
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
-    & tar.exe -xf $Archive -C $DestDir
-    if ($LASTEXITCODE -ne 0) { throw "tar.exe не смог распаковать $Archive (exit $LASTEXITCODE)" }
+    $tar = if ($IsWindows) { "tar.exe" } else { "tar" }
+    & $tar -xf $Archive -C $DestDir
+    if ($LASTEXITCODE -ne 0) { throw "tar не смог распаковать $Archive (exit $LASTEXITCODE)" }
 }
 
 function Find-File {
