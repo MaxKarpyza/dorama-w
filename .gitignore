@@ -24,3 +24,8 @@ build/android/gen/
 build/android/overlay.json
 build/android/app/src/main/jniLibs/
 build/android/ffmpeg/
+
+# Генерируемые файлы Linux-сборки
+/build/linux/doramaw.desktop
+/build/linux/appimage/doramaw
+/build/linux/appimage/doramaw.png
