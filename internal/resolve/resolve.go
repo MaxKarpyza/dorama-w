@@ -287,32 +287,7 @@ func (r *Resolver) Resolve(ctx context.Context, req Request) ([]Media, error) {
 		}
 	}
 	if IsAlloha(req.URL) {
-		media, allohaErr := r.resolveAlloha(ctx, req, req.Proxy)
-		if allohaErr == nil && len(media) > 0 {
-			return media, nil
-		}
-		// API Alloha отвечает 404 из-за подписи Borth: отдаём маркер, менеджер
-		// загрузок резолвит его браузером прямо перед стартом задачи.
-		if r.browser != nil && req.Referer != "" && req.Season > 0 && req.Episode > 0 {
-			ua := r.ua
-			if ua == "" {
-				ua = defaultUA
-			}
-			return []Media{{
-				URL:  BrowserMarker(req.Referer, req.URL, req.Season, req.Episode),
-				Kind: "browser",
-				Headers: map[string]string{
-					"User-Agent": ua,
-					"Origin":     allohaOrigin(req.URL),
-					"Referer":    req.URL,
-				},
-				Proxy: req.Proxy,
-			}}, nil
-		}
-		if allohaErr != nil {
-			return nil, allohaErr
-		}
-		return nil, ErrNoSources
+		return r.resolveAlloha(ctx, req, req.Proxy)
 	}
 	if IsDirectMedia(req.URL) {
 		if media, err := r.resolveDirect(ctx, req, req.Proxy); err == nil && len(media) > 0 {
