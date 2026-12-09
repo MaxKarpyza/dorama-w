@@ -30,11 +30,14 @@ const UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 var (
 	uaRand = rand.New(rand.NewSource(time.Now().UnixNano()))
 	uaMu   sync.Mutex
+	uaUsed = map[string]bool{}
 )
 
 // RandomUserAgent выдаёт правдоподобный UA браузера. Alloha ограничивает
 // квоту на пару (IP, UA): 20% плейлиста на клиента, поэтому каждая сессия
 // получает новый UA — официальное приложение тоже генерирует его случайно.
+// Уже выданные UA не повторяются, пока пул не исчерпан: повтор попал бы на
+// «сожжённый» адрес и сервер не выдал бы токен.
 func RandomUserAgent() string {
 	uaMu.Lock()
 	defer uaMu.Unlock()
@@ -42,10 +45,22 @@ func RandomUserAgent() string {
 		"Windows NT 10.0; Win64; x64",
 		"Windows NT 10.0; WOW64",
 		"Macintosh; Intel Mac OS X 10_15_7",
+		"Macintosh; Intel Mac OS X 13_6_1",
 		"X11; Linux x86_64",
 	}
-	return fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36",
-		platforms[uaRand.Intn(len(platforms))], 126+uaRand.Intn(33))
+	for attempt := 0; attempt < 12; attempt++ {
+		ua := fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36",
+			platforms[uaRand.Intn(len(platforms))], 100+uaRand.Intn(59))
+		if !uaUsed[ua] {
+			uaUsed[ua] = true
+			return ua
+		}
+	}
+	// Пул исчерпан (много сессий за запуск) — допускаем повтор.
+	ua := fmt.Sprintf("Mozilla/5.0 (%s) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36",
+		platforms[uaRand.Intn(len(platforms))], 100+uaRand.Intn(59))
+	uaUsed[ua] = true
+	return ua
 }
 
 // borthHash — первая часть подписи Borth: постоянна для этого плеера.
