@@ -29,3 +29,5 @@ build/android/ffmpeg/
 /build/linux/doramaw.desktop
 /build/linux/appimage/doramaw
 /build/linux/appimage/doramaw.png
+
+/dist/
