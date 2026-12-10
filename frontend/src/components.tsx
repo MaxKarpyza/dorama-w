@@ -487,17 +487,62 @@ export function Poster({
 
 /* ---------- misc ---------- */
 
-export function SkeletonGrid({ count = 12 }: { count?: number }) {
+// Одна skeleton-карточка сетки: пропорции как у .poster (арт 2/3 + две строки
+// под ней), чтобы заглушки не отличались от реальных карточек по высоте.
+export function SkeletonCard() {
+  return (
+    <>
+      <div className="skeleton" style={{ aspectRatio: "2 / 3" }} />
+      <div
+        className="skeleton"
+        style={{ height: 12, marginTop: 10, width: "70%" }}
+      />
+    </>
+  );
+}
+
+// Сколько колонок сейчас у .grid: на мобильных (≤900px) сетка фиксирована в 2
+// колонки, на десктопе — auto-fill minmax(158px, 1fr) с gap 16px.
+export function gridColumns(width: number): number {
+  if (width <= 900) return 2;
+  return Math.max(2, Math.floor((width + 16) / (158 + 16)));
+}
+
+// Число skeleton-карточек, заполняющих видимую область: колонки считаем от
+// ширины .content, строки — от его же высоты минус отступ сверху. Без этого
+// фиксированные 12 заглушек на широком экране оставляли пустое место под
+// сеткой при первоначальной загрузке.
+export function useGridFillCount(topOffset = 200): number {
+  const [count, setCount] = useState(12);
+  useEffect(() => {
+    const update = () => {
+      const content = document.querySelector<HTMLElement>(".content");
+      const w = content?.clientWidth ?? window.innerWidth;
+      const cols = gridColumns(w);
+      const viewH = content?.clientHeight ?? window.innerHeight;
+      const colW = w / cols;
+      // Высота карточки: арт 2/3 + название/метаданные (~70px) + gap строки.
+      const cardH = colW * 1.5 + 70 + 20;
+      const rows = Math.max(2, Math.ceil((viewH - topOffset) / cardH));
+      setCount(cols * rows);
+    };
+    update();
+    window.addEventListener("resize", update);
+    const t = setTimeout(update, 300);
+    return () => {
+      window.removeEventListener("resize", update);
+      clearTimeout(t);
+    };
+  }, [topOffset]);
+  return count;
+}
+
+export function SkeletonGrid() {
+  const count = useGridFillCount();
   return (
     <div className="grid">
       {Array.from({ length: count }, (_, i) => (
-        <div key={i}>
-          <div className="skeleton" style={{ aspectRatio: "2 / 3" }} />
-          <div
-            className="skeleton"
-            style={{ height: 12, marginTop: 10, width: "70%" }}
-          />
-        </div>
+        <SkeletonCard key={i} />
       ))}
     </div>
   );

@@ -461,6 +461,9 @@ img {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  /* Фиксированная высота двух строк: у однострочных названий год и метаданные
+   не взбираются выше, строки карточек не рвётся пустотами. */
+  min-height: 2.6em;
 }
 
 .poster-meta {

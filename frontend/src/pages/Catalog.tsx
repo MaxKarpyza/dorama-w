@@ -5,7 +5,7 @@ import type {
   SortOption,
   Title,
 } from "../../bindings/doramaw/internal/models/models.js";
-import { Catalog, errorText, on } from "../api";
+import { Catalog, errorText, imageUrl, on } from "../api";
 import * as SettingsService from "../../bindings/doramaw/internal/app/settingsservice.js";
 import type { CatalogFilters } from "../../bindings/doramaw/internal/models/models.js";
 import { useApp } from "../context";
@@ -16,7 +16,9 @@ import {
   Icon,
   Poster,
   ScrollToTop,
+  SkeletonCard,
   SkeletonGrid,
+  gridColumns,
 } from "../components";
 import { navigate } from "../router";
 
@@ -100,6 +102,41 @@ const EXPAND_AT = 8;
 // прокручивать и восстанавливать надо именно его.
 function scroller(): HTMLElement | null {
   return document.querySelector<HTMLElement>(".content");
+}
+
+// Обложки новых карточек греем заранее: пока пользователь смотрит верх
+// списка, картинки нижележащих карточек уже лежат в кэше вьювера, и при
+// прокрутке они появляются без задержки. Прогрев ограничен по числу
+// параллельных запросов, повторный прогрев одного URL исключается.
+const PRELOAD_ACTIVE = 6;
+const warmedPosters = new Set<string>();
+
+function preloadPosters(titles: Title[]): void {
+  const urls: string[] = [];
+  for (const t of titles) {
+    const url = imageUrl(t.posterPath, "w342");
+    if (url && !warmedPosters.has(url)) {
+      warmedPosters.add(url);
+      urls.push(url);
+    }
+  }
+  let next = 0;
+  let active = 0;
+  const step = () => {
+    while (active < PRELOAD_ACTIVE && next < urls.length) {
+      const img = new Image();
+      const url = urls[next++];
+      active++;
+      const done = () => {
+        active--;
+        step();
+      };
+      img.onload = done;
+      img.onerror = done;
+      img.src = url;
+    }
+  };
+  step();
 }
 
 // scrollTo двигает список. Восстановление позиции делаем без анимации,
@@ -270,7 +307,9 @@ export default function CatalogPage({
           pendingRef.current = true;
           setPage((p) => p + 1);
         },
-        { rootMargin: "600px" },
+        // Запас в полтора экрана: следующая страница запрашивается заранее,
+        // пока пользователь ещё не дошёл до конца списка.
+        { rootMargin: "1200px" },
       );
       observer.observe(node);
       observerRef.current = observer;
@@ -533,6 +572,7 @@ export default function CatalogPage({
         if (first) {
           itemsRef.current = rows;
           setItems(rows);
+          preloadPosters(rows);
           exhausted = rows.length === 0;
           setReachedEnd(exhausted);
         } else {
@@ -544,6 +584,7 @@ export default function CatalogPage({
           } else {
             itemsRef.current = [...itemsRef.current, ...added];
             setItems(itemsRef.current);
+            preloadPosters(added);
           }
         }
         const total = result.totalPages || 1;
@@ -846,6 +887,7 @@ export default function CatalogPage({
               />
             ))}
           </div>
+          {loadingMore || searchPending ? <LoadMoreSkeleton /> : null}
           <div
             className="inline"
             style={{ justifyContent: "center", marginTop: 28 }}
@@ -867,6 +909,29 @@ export default function CatalogPage({
       )}
 
       <ScrollToTop pages={2} />
+    </div>
+  );
+}
+
+// Заглушка дозагрузки: строка skeleton-карточек на всю ширину сетки, пока
+// грузится следующая страница. Убирает пустое место под списком: новые
+// карточки встают сразу за заглушками без скачка сетки.
+function LoadMoreSkeleton() {
+  const [cols, setCols] = useState(8);
+  useEffect(() => {
+    const update = () => {
+      const content = document.querySelector<HTMLElement>(".content");
+      setCols(gridColumns(content?.clientWidth ?? window.innerWidth));
+    };
+    update();
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
+  return (
+    <div className="grid" style={{ marginTop: 20 }}>
+      {Array.from({ length: cols }, (_, i) => (
+        <SkeletonCard key={i} />
+      ))}
     </div>
   );
 }
